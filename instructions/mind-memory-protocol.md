@@ -4,8 +4,8 @@ Use this protocol whenever the `mind` MCP server is available.
 
 ## Required First Actions
 
-1. `checkpoint_query` — find available checkpoints for the current project space
-2. `checkpoint_load { checkpointName: "<name>" }` — recover a specific checkpoint by name
+1. `checkpoint_query` — find available checkpoints for the current project space (Code Mode: call as `tools.mind.checkpoint_query` INSIDE `execute`; a bare `search(...)` in `{ code }` is never valid — host-level `search` is discovery only and `tools.mind.search` does not exist)
+2. `checkpoint_load { checkpointName: "<name>" }` — recover a specific checkpoint by name (Code Mode: `tools.mind.checkpoint_load` inside `execute`; run `tools.mind.checkpoint_query` first)
 3. `space_get` — check if the project space exists (use repo/directory name: `projects/<repo-name>`)
 4. If space doesn't exist: `space_create` with `tags: ["type:project"]`
 5. `memory_query { space: "<project>", search: "<current-task-keywords>" }` — find related context
@@ -154,20 +154,20 @@ applicable, and has no historical value. Otherwise, mark it with
 
 ## Session End
 
-1. Checkpoints hold live state; `checkpoint_done` completes the active checkpoint and creates a same-space `session-*` summary memory in `projects/<repo-name>` with `type:session` + `cat:summary` at T3.
+1. Checkpoints hold live state; `checkpoint_done` (Code Mode: `tools.mind.checkpoint_done`) completes the active checkpoint and creates a same-space `session-*` summary memory in `projects/<repo-name>` with `type:session` + `cat:summary` at T3.
 2. (optional) `memory_update` to enrich the session memory if needed
 
 ## Checkpoint Aging
 
 If the active checkpoint is **less than 30 minutes old**: continue using it.
-If it is **30 minutes or older**: close it with `checkpoint_done` and create a new one with `checkpoint_save`.
+If it is **30 minutes or older**: close it with `checkpoint_done` and create a new one with `checkpoint_save` (Code Mode: `tools.mind.checkpoint_done` / `tools.mind.checkpoint_save`).
 
 ## Post-Compaction Recovery
 
 If context resets or compaction happens:
 
-1. `checkpoint_query` to find available checkpoints
-2. `checkpoint_load { checkpointName: "<name>" }` to restore a specific checkpoint
+1. `checkpoint_query` (Code Mode: `tools.mind.checkpoint_query`) to find available checkpoints
+2. `checkpoint_load { checkpointName: "<name>" }` (Code Mode: `tools.mind.checkpoint_load`) to restore a specific checkpoint
 3. `memory_query { space: "<project>", search: "<keywords>" }` for recent context
 4. Re-establish goal, pending steps, and relevant files before making edits
 

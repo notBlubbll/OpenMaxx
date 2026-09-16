@@ -358,6 +358,12 @@ and creates a same-space `session-*` summary memory in `projects/<repo>` with
 
 **Code Mode naming (OpenCode V2):** the tool names above are bare MCP names. In subagent Code Mode, call the prefixed form: `memory_add` → `return tools.mind.memory_add({...})`; effective permission action is `mind_<tool>` (e.g. `mind_memory_add`). Note: every `write_findings` call auto-mirrors the findings into mind (space `projects/<repo>`, tags `type:finding,source:findings-mcp`) — mirror failures are stderr-only and never fail the write. write_findings is the exception — it is direct-only (server has codemode:false); never call tools.write.findings
 
+**Inside `execute` only `tools.*` is callable — sandbox rule (read before calling anything):**
+- The `execute` sandbox (`{ code }`) can call ONLY the `tools.*` namespace, e.g. `return await tools.mind.checkpoint_query({ space: "projects/<repo>" })`.
+- A bare `search(...)` written as execute CODE is INVALID: host-level `search` lives BESIDE `execute`, not inside it, so `search` is `undefined` in the sandbox and the call fails with `The called value is not a function (line 1, col 1)`. Never put `search(...)` in `{ code }`.
+- Host `search` is DISCOVERY ONLY. Call it as its OWN host tool call, OUTSIDE `execute` (host shape: `search(input: { query: "checkpoint" })`), to reveal catalog entries the partial catalog hides (e.g. the `checkpoint_*` tools); then invoke the revealed namespaced path INSIDE `execute`.
+- There is NO `tools.mind.search`. Mind exposes 18 tools and none is named `search`; full-text search is the `search` PARAMETER of `tools.mind.memory_query({ space, search })`. Any bare `search`/`query` wording elsewhere in this file means that parameter, never a callable tool.
+
 ---
 
 ## write_findings Contract

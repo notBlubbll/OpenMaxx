@@ -94,8 +94,16 @@ Select-String "$env:USERPROFILE\.local\share\opencode\log\opencode.log" -Pattern
 # expect: providerID=commandcode modelID=meta/muse-spark-1.3-contributor
 ```
 
-Subagent sessions are title-tagged ([Edit], [Coordinate], [Research],
-[Detective], [Explore]) for easy identification.
+Child (subagent) session titles come VERBATIM from the spawn call's `description` at creation time — there is no auto-retitle, and resume calls never retitle. Always prefix `description` with the type tag so the session tree stays scannable; never tag the primary session itself:
+
+- `[✏️Edit]` — edit
+- `[🤖Coordinate]` — coordinator
+- `[🔎Research]` — research
+- `[🕵🏼‍♂️Detective]` — detective
+- `[🔎Explore]` — explore
+- `[🤖General]` — general
+
+If a spawn went out untagged, fix it retroactively with `tools.opencode.session_rename({ sessionID, title })` — include the real emoji in the title string.
 
 ## Data note
 

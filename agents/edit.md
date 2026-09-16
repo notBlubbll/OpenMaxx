@@ -1,7 +1,7 @@
 ---
 description: "✏️Edit agent for applying code edits and running build/verify commands with MINIMUM tool requests. Provide exact file paths and precise change descriptions; it applies edits and reports results."
 mode: subagent
-model: commandcode/meta/muse-spark-1.3-contributor
+model: tinyproxy/meta/muse-spark-1.3-contributor
 steps: 80
 color: "#ffd54f"
 permissions:
@@ -21,6 +21,9 @@ permissions:
     resource: "*"
     effect: allow
   - action: subagent
+    resource: "*"
+    effect: deny
+  - action: compress
     resource: "*"
     effect: deny
 settings:

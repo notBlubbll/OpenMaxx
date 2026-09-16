@@ -119,10 +119,17 @@ export default {
       // twins that correctly DON'T listen; killing them causes restart loops.
       try {
         const { execFile } = await import("node:child_process");
+        const nodePid = process.pid;
         await new Promise((resolve) => {
           execFile("powershell", ["-NoProfile", "-Command",
-            `$c = Get-NetTCPConnection -LocalPort ${PORT} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -First 1; if ($c) { Stop-Process -Id $c -Force }`
-          ], () => resolve());
+            `$c = Get-NetTCPConnection -LocalPort ${PORT} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -First 1; $nodePid = ${nodePid}; if (-not $c) { Write-Output 'SKIP reason=no-listener'; return }; $n = (Get-Process -Id $c -ErrorAction SilentlyContinue).ProcessName; if (-not $n) { $n = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $c) -ErrorAction SilentlyContinue).Name }; if (-not $n) { Write-Output ('SKIP pid=' + $c + ' name=<unknown> reason=process-gone'); return }; if (($c -eq $PID) -or ($c -eq $nodePid)) { Write-Output ('SKIP pid=' + $c + ' name=' + $n + ' reason=self-or-caller'); return }; $pp = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $nodePid) -ErrorAction SilentlyContinue).ParentProcessId; if ($pp -and ($c -eq $pp)) { Write-Output ('SKIP pid=' + $c + ' name=' + $n + ' reason=caller-parent'); return }; if ($n -match '^opencode$') { Write-Output ('SKIP pid=' + $c + ' name=' + $n + ' reason=opencode-lifeline'); return }; if (($n -notmatch '^sleeve-gateway$') -and ($n -notmatch '^sleeve-gateway.exe$')) { Write-Output ('SKIP pid=' + $c + ' name=' + $n + ' reason=allowlist-mismatch'); return }; Stop-Process -Id $c -Force; Write-Output ('KILLED pid=' + $c + ' name=' + $n)`
+          ], (err, stdout, stderr) => {
+            try {
+              const out = `${stdout || ""}${stderr || ""}`.trim() || (err ? `exec-error: ${err.message}` : "no-output (no listener or powershell failed silently)");
+              log(`killZombies: ${out}`);
+            } catch {}
+            resolve();
+          });
         });
         await new Promise((r) => setTimeout(r, 2000));
       } catch {}

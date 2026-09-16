@@ -1,7 +1,7 @@
 ---
 description: "🔎Research worker for parallel fan-out lookups. Executes ONE focused search/read task with direct tools, saves findings via write_findings and returns the file path plus a one-line summary. Spawned by detective; cannot spawn subagents."
 mode: subagent
-model: commandcode/meta/muse-spark-1.3-contributor
+model: tinyproxy/meta/muse-spark-1.3-contributor
 steps: 100
 color: "#7aa2f7"
 permissions:
@@ -23,6 +23,9 @@ permissions:
   - action: execute
     resource: "*"
     effect: allow
+  - action: compress
+    resource: "*"
+    effect: deny
 settings:
   reasoningEffort: low
 ---

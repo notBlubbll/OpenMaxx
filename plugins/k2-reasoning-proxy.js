@@ -66,7 +66,10 @@ export default {
     // Re-check when server reconnects
     ctx.event?.subscribe?.({}).then?.(async (iter) => {
       for await (const ev of iter) {
-        if (ev.type === "server.connected") await ensureRunning();
+        if (ev.type === "server.connected") {
+          // DISABLED 2026-09-15: k2-proxy-server (:8089) is dead; re-firing ensureRunning() on every reconnect only produced EADDRINUSE spam.
+          console.log("[k2-reasoning-proxy] server.connected autostart DISABLED");
+        }
       }
     }).catch(() => {});
   },

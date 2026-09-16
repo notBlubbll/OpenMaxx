@@ -1,7 +1,7 @@
 ---
 description: "🔎Deep code lookup agent (coordinator tool for small research lookups and fallback gaps). Reads code, traces call paths, and returns structured findings with exact file:line references DIRECTLY in its final message; cannot spawn subagents."
 mode: subagent
-model: commandcode/meta/muse-spark-1.3-contributor
+model: tinyproxy/meta/muse-spark-1.3-contributor
 steps: 150
 color: "#7aa2f7"
 permissions:
@@ -23,6 +23,9 @@ permissions:
   - action: mind_*
     resource: "*"
     effect: allow
+  - action: compress
+    resource: "*"
+    effect: deny
 settings:
   reasoningEffort: low
 ---

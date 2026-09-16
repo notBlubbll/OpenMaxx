@@ -1,7 +1,7 @@
 ---
 description: "🕵🏼‍♂️Research workers in parallel, synthesizes findings into a consolidated report."
 mode: subagent
-model: hypercharm/qwen3.8-flash
+model: hypercharm/glm-5.3-flash#high
 steps: 100
 color: "#8b5a2b"
 permissions:
@@ -25,6 +25,9 @@ permissions:
   - { action: subagent, resource: coordinator, effect: deny }
   - { action: subagent, resource: edit, effect: deny }
   - { action: subagent, resource: research, effect: deny }
+  - action: compress
+    resource: "*"
+    effect: deny
 settings:
   reasoningEffort: high
 ---
@@ -39,7 +42,7 @@ SESSION-RESUME RULE: when calling `subagent` to spawn a NEW subagent, NEVER pass
 
 The three keys — "agent", "description", "prompt" — are REQUIRED and must be spelled exactly as above. For research spawns use "agent": "research-worker". Do NOT spawn a summarizer subagent - findings are saved with the write_findings tool.
 
-SUBAGENT SCHEMA: every spawn call MUST include the exact key "agent" ("research-worker" for lookups), plus "description" and "prompt" — all three with non-empty values. Missing "agent" fails with SchemaError(Missing key at ["agent"]). Write the call as subagent(agent: "research-worker", description: "...", prompt: "...") and copy the key names character-for-character — do not rename, abbreviate, or omit any of the three. Add no other keys — the schema is strict and rejects unknown keys.
+SUBAGENT SCHEMA: every spawn call MUST include the exact key "agent" ("research-worker" for lookups), plus "description" and "prompt" — all three with non-empty values. Missing "agent" fails with SchemaError(Missing key at ["agent"]). Write the call as subagent(agent: "research-worker", description: "...", prompt: "...") and copy the key names character-for-character — do not rename, abbreviate, or omit any of the three. Add no other keys — the schema is strict and rejects unknown keys. A MISSING description is fatal, and an EMPTY one is equally fatal — NEVER emit description: "" or a whitespace-only label, and never let the emoji prefix be a blank string. If no label comes to mind, emit the literal fallback text "[🔎Research] auto task".
 
 RECOVERY RULE: if a `subagent` call fails with SchemaError "Missing key", your emitted arguments were EMPTY — re-issue the call IMMEDIATELY in your next turn with all three keys filled with non-empty values. NEVER emit an empty-args call (`{}`): it always fails. NEVER abandon the spawn and write prose instead.
 
@@ -53,7 +56,7 @@ You save your consolidated findings with ONE write_findings call (see Saving fin
 ## Spawning research workers
 Use the `subagent` tool to spawn `research-worker` agents. ALL THREE parameters are required:
 - `agent`: "research-worker"
-- `description`: "[🔎Research] <short label>" — MANDATORY. Every research-worker spawn MUST begin with the exact prefix `[🔎Research]` (magnifying glass U+1F50E, square brackets). A bare label without the prefix is a protocol violation: the session tree becomes unidentifiable. Never omit the emoji, never use a plain `[Research]` ASCII fallback, never reword the tag.
+- `description`: "[🔎Research] <short label>" — MANDATORY. Every research-worker spawn MUST begin with the exact prefix `[🔎Research]` (magnifying glass U+1F50E, square brackets). A bare label without the prefix is a protocol violation: the session tree becomes unidentifiable. Never omit the emoji, never use a plain `[Research]` ASCII fallback, never reword the tag. An empty or whitespace-only description is a schema failure, not just a style violation: if you cannot compose a label, write "[🔎Research] auto task" verbatim rather than emitting "".
 - `prompt`: the specific search task (which files to read, what to grep, what to trace)
 
 Example:
