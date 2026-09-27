@@ -266,3 +266,21 @@ function extractName(argsStr) {
   const clean = name.slice(0, 64).replace(/_+$/, "");
   return clean.length > 0 ? clean : null;
 }
+
+// Default plugin export required by the OpenCode plugin loader.
+// The named SseToolCallFix export above is preserved for direct imports;
+// this default export is a safe pass-through that never throws at load time.
+export default {
+  id: "sse-toolcall-fix",
+  setup: (ctx) => {
+    try {
+      const inst = new SseToolCallFix();
+      if (typeof inst.setup === "function") return inst.setup(ctx);
+      if (inst.hooks && typeof inst.hooks === "function") return inst.hooks;
+      return;
+    } catch (err) {
+      console.warn("[sse-toolcall-fix] setup fallback:", err && err.message ? err.message : err);
+      return;
+    }
+  },
+}

@@ -1,6 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "hypercharm/glm-5.3-flash",
+  "model": "camelai/auto#max",
   "permission": {
     "external_directory": {
       "*": "allow"
@@ -19,7 +19,7 @@
     },
     {
       "action": "subagent",
-      "resource": "coordinator",
+      "resource": "process",
       "effect": "allow"
     },
     {
@@ -70,6 +70,30 @@
     }
   },
   "agents": {
+    "process": {
+      "description": "⚡Process ⚡ encapsulated primary orchestrator: plans tasks, pre-explores via detective, delegates implementation to Execution, and synthesizes the concise final response.",
+      "mode": "subagent",
+      "model": "opencode/space-bunny-free",
+      "steps": 150,
+      "color": "#8bc34a",
+      "permissions": [
+        { "action": "edit", "resource": "*", "effect": "deny" },
+        { "action": "shell", "resource": "*", "effect": "deny" },
+        { "action": "glob", "resource": "*", "effect": "deny" },
+        { "action": "grep", "resource": "*", "effect": "deny" },
+        { "action": "execute", "resource": "*", "effect": "allow" },
+        { "action": "write_findings", "resource": "*", "effect": "deny" },
+        { "action": "write", "resource": "*", "effect": "allow" },
+        { "action": "subagent", "resource": "*", "effect": "deny" },
+        { "action": "subagent", "resource": "Execution", "effect": "allow" },
+        { "action": "subagent", "resource": "detective", "effect": "allow" },
+        { "action": "subagent", "resource": "research", "effect": "allow" },
+        { "action": "compress", "resource": "*", "effect": "deny" }
+      ],
+      "settings": {
+        "reasoningEffort": "high"
+      }
+    },
     "explore": {
       "description": "🔎Explore agent specialized for exploring codebases. Use this when you need to quickly find files by patterns (eg. 'src/components/**/*.tsx'), search code for keywords (eg. 'API endpoints'), or answer questions about the codebase (eg. 'how do API endpoints work?'). When calling this agent, specify the desired thoroughness level: 'quick' for basic searches, 'medium' for moderate exploration, or 'very thorough' for comprehensive analysis across multiple locations and naming conventions.",
       "mode": "subagent",
@@ -114,9 +138,9 @@
       ]
     },
     "research": {
-      "description": "🔎Deep code lookup agent (coordinator tool for small research lookups and fallback gaps). Reads code, traces call paths, and returns structured findings with exact file:line references DIRECTLY in its final message; cannot spawn subagents.",
+      "description": "🔎Deep code lookup agent (Execution tool for small research lookups and fallback gaps). Reads code, traces call paths, and returns structured findings with exact file:line references DIRECTLY in its final message; cannot spawn subagents.",
       "mode": "subagent",
-      "model": "tinyproxy/meta/muse-spark-1.3-contributor",
+      "model": "tinyproxy/mimo-v2.6-flash-free",
       "steps": 150,
       "color": "#7aa2f7",
       "permissions": [
@@ -163,7 +187,7 @@
     "research-worker": {
       "description": "🔎Research worker for parallel fan-out lookups. Executes ONE focused search/read task with direct tools, saves findings via write_findings and returns the file path plus a one-line summary. Spawned by detective; cannot spawn subagents.",
       "mode": "subagent",
-      "model": "tinyproxy/meta/muse-spark-1.3-contributor",
+      "model": "tinyproxy/mimo-v2.6-flash-free",
       "steps": 100,
       "color": "#7aa2f7",
       "permissions": [
@@ -251,7 +275,7 @@
         },
         {
           "action": "subagent",
-          "resource": "coordinator",
+          "resource": "Execution",
           "effect": "deny"
         },
         {
@@ -282,7 +306,7 @@
     "edit": {
       "description": "✏️Edit agent for applying code edits and running build/verify commands with MINIMUM tool requests. Provide exact file paths and precise change descriptions; it applies edits and reports results.",
       "mode": "subagent",
-      "model": "tinyproxy/meta/muse-spark-1.3-contributor",
+      "model": "hypercharm/qwen3.8-flash",
       "steps": 80,
       "color": "#ffd54f",
       "permissions": [
@@ -331,8 +355,8 @@
         "reasoningEffort": "medium"
       }
     },
-    "coordinator": {
-      "description": "🤖Coordinator sub-orchestrator for complex multi-step work. Plans, sequences, and delegates implementation to edit subagents and small research lookups to research subagents. Cannot edit, run shell, or search itself.",
+    "Execution": {
+      "description": "🤖Execution sub-orchestrator for complex multi-step work. Plans, sequences, and delegates implementation to edit subagents and small research lookups to research subagents. Cannot edit, run shell, or search itself.",
       "mode": "subagent",
       "model": "hypercharm/deepseek-v4.1-flash#high",
       "steps": 150,
@@ -2742,7 +2766,7 @@
         "timeout": 1800000,
         "chunkTimeout": 300000,
         "headers": {
-          "Authorization": "Bearer dr7l1xevtvaemskri6ax8u7opa9ys8a5tvtxn5ity7xejdr7",
+          "Authorization": "REDACTED",
           "anthropic-version": "2023-06-01"
         }
       },
@@ -3313,7 +3337,8 @@
   },
   "instructions": [
     "AGENTS.md",
-    "skills.md"
+    "instructions/mind-memory-protocol.md",
+    "instructions/opencode-v1-v2-setup.md"
   ],
   "compaction": {
     "prune": true

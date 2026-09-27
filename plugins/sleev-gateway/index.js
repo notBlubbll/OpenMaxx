@@ -71,10 +71,12 @@ export default {
       return null;
     }
 
-    async function isUp() {
+    async function isListening() {
       const { request } = await import("node:http");
-      // Stage 1: TCP liveness (any HTTP response = process alive).
-      const alive = await new Promise((resolve) => {
+      // Stage 1: TCP liveness (any HTTP response = process alive). This is the
+      // REUSE gate: a listening port means some process already owns the
+      // gateway, so no other racer may kill+respawn on top of it.
+      return new Promise((resolve) => {
         const req = request(`http://${HOST}:${PORT}/`, { method: "GET", timeout: 4000 }, (res) => {
           resolve(true);
           res.resume();
@@ -83,7 +85,10 @@ export default {
         req.on("timeout", () => { req.destroy(); resolve(false); });
         req.end();
       });
-      if (!alive) return false;
+    }
+
+    async function isUp() {
+      if (!(await isListening())) return false;
       // Stage 2: end-to-end chat resolution. A wedged gateway still answers
       // TCP and even serves /v1/models, but 400/401s every chat request —
       // so only a real (minimal, 1-token, non-streaming) completion counts
@@ -121,7 +126,9 @@ export default {
         const { execFile } = await import("node:child_process");
         const nodePid = process.pid;
         await new Promise((resolve) => {
-          execFile("powershell", ["-NoProfile", "-Command",
+          // windowsHide: plugin-spawned powershell must NEVER flash a console
+          // window (background zombie-killer, not a user-facing tool).
+          execFile("powershell", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
             `$c = Get-NetTCPConnection -LocalPort ${PORT} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -First 1; $nodePid = ${nodePid}; if (-not $c) { Write-Output 'SKIP reason=no-listener'; return }; $n = (Get-Process -Id $c -ErrorAction SilentlyContinue).ProcessName; if (-not $n) { $n = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $c) -ErrorAction SilentlyContinue).Name }; if (-not $n) { Write-Output ('SKIP pid=' + $c + ' name=<unknown> reason=process-gone'); return }; if (($c -eq $PID) -or ($c -eq $nodePid)) { Write-Output ('SKIP pid=' + $c + ' name=' + $n + ' reason=self-or-caller'); return }; $pp = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $nodePid) -ErrorAction SilentlyContinue).ParentProcessId; if ($pp -and ($c -eq $pp)) { Write-Output ('SKIP pid=' + $c + ' name=' + $n + ' reason=caller-parent'); return }; if ($n -match '^opencode$') { Write-Output ('SKIP pid=' + $c + ' name=' + $n + ' reason=opencode-lifeline'); return }; if (($n -notmatch '^sleeve-gateway$') -and ($n -notmatch '^sleeve-gateway.exe$')) { Write-Output ('SKIP pid=' + $c + ' name=' + $n + ' reason=allowlist-mismatch'); return }; Stop-Process -Id $c -Force; Write-Output ('KILLED pid=' + $c + ' name=' + $n)`
           ], (err, stdout, stderr) => {
             try {
@@ -135,15 +142,55 @@ export default {
       } catch {}
     }
 
-    let starting = false; // singleflight: concurrent ensureRunning calls must not spawn twice (EADDRINUSE -> exit 255)
+    async function reapTwins() {
+      // The gateway binary forks supervisor/harness twins that never listen on
+      // PORT, so killZombies() -- which targets only the port holder -- can
+      // never see them. That is the leak: one spawn yields N processes and
+      // only 1 of them is reclaimable. Reap the rest here.
+      //
+      // Safety: only processes whose command line carries this plugin's own
+      // `--port 17321` marker are touched, so a Sleev desktop app managing a
+      // different port is never killed. The port holder is skipped (killZombies
+      // owns that), as are our own process and our parent.
+      try {
+        const { execFile } = await import("node:child_process");
+        const nodePid = process.pid;
+        await new Promise((resolve) => {
+          execFile("powershell", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
+            `$keep = @(Get-NetTCPConnection -LocalPort ${PORT} -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess); $pp = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + ${nodePid}) -ErrorAction SilentlyContinue).ParentProcessId; $out = @(); foreach ($proc in (Get-CimInstance Win32_Process -Filter "Name='sleeve-gateway.exe'" -ErrorAction SilentlyContinue)) { $procId = $proc.ProcessId; if ($keep -contains $procId) { continue }; if (($procId -eq ${nodePid}) -or ($procId -eq $pp)) { continue }; if (([string]$proc.CommandLine) -notmatch ('--port\\s+' + ${PORT})) { continue }; try { Stop-Process -Id $procId -Force -ErrorAction Stop; $out += ('REAPED pid=' + $procId) } catch {} }; if ($out.Count -eq 0) { Write-Output 'REAP none' } else { Write-Output ($out -join '; ') }`
+          ], (err, stdout, stderr) => {
+            try {
+              const out = `${stdout || ""}${stderr || ""}`.trim() || (err ? `exec-error: ${err.message}` : "no-output");
+              log(`reapTwins: ${out}`);
+            } catch {}
+            resolve();
+          });
+        });
+        await new Promise((r) => setTimeout(r, 500));
+      } catch {}
+    }
+
+    // OpenCode evaluates this plugin once per server process (and sometimes more
+    // than once per process under different entry URLs), and every one of them
+    // subscribes to `server.connected`. A per-closure flag therefore cannot
+    // serialize the racers -- mirror mimo-bridge.js and keep the flag on a
+    // process-global symbol, plus a cooldown so a gateway is condemned or
+    // replaced at most once per RESPAWN_COOLDOWN_MS across all of them.
+    const stateKey = Symbol.for("opencode.sleev-gateway.state");
+    const st = globalThis[stateKey] || (globalThis[stateKey] = { starting: false, lastSpawn: 0 });
+    const RESPAWN_COOLDOWN_MS = 5 * 60 * 1000;
 
     async function ensureRunning() {
       try {
-        if (await isUp()) return;
-        if (starting) return;
-        await new Promise((r) => setTimeout(r, 2000));
-        if (await isUp()) return; // re-check: gateway may have just come up
-        starting = true;
+        // Reuse before anything else. A listener that also answers the deep
+        // probe is healthy: leave it strictly alone. This is what stops every
+        // OpenCode process from racing to kill+respawn one good instance.
+        if (await isListening() && (await isUp())) return;
+        if (st.starting) return;
+        // Replacing or condemning a gateway is destructive and every live
+        // OpenCode process walks this path, so elect a single owner per
+        // cooldown via the shared process-global timestamp.
+        if (Date.now() - st.lastSpawn < RESPAWN_COOLDOWN_MS) return;
         if (!isSignedIn()) {
           log("not signed in (config.json auth.signedIn != true) - sign in, then restart");
           return;
@@ -152,9 +199,13 @@ export default {
         const bin = gatewayBin();
         if (!bin) { log("gateway binary not found (config.json gateway.binPath)"); return; }
 
-        // Unhealthy or absent: kill everything (wedged holder + zombies) and
-        // spawn one fresh instance with the minimal known-good arg set.
+        st.starting = true;
+        st.lastSpawn = Date.now();
+        // Unhealthy or absent: clear the ENTIRE sleeve-gateway family (port
+        // holder plus the forked twins) and start one fresh instance with the
+        // minimal known-good arg set.
         await killZombies();
+        await reapTwins();
         const child = spawn(bin, [
           "--host", HOST,
           "--port", String(PORT),
@@ -170,19 +221,29 @@ export default {
           await new Promise((r) => setTimeout(r, 500));
           if (await isUp()) { log(`gateway ready on http://${HOST}:${PORT}`); return; }
         }
-        log("gateway did not become healthy within timeout");
+        // Never abandon a detached+unref'd instance on timeout: that is exactly
+        // how the pile-up accumulated, one leaked gateway (plus its twins) per
+        // timed-out cycle.
+        log("gateway did not become healthy within timeout - reaping this instance");
+        await killZombies();
+        await reapTwins();
       } catch (e) {
         log(`ensureRunning failed: ${e?.message || String(e)}`);
       } finally {
-        starting = false;
+        st.starting = false;
       }
     }
 
     await ensureRunning();
+    // v16.16 crash-proofing: the event subscription below is a forever-loop;
+    // if its iterator throws (server shutdown, socket hiccup) it used to be
+    // an unhandled rejection = Bun can kill the whole server. Swallow and log.
     ctx.event?.subscribe?.({}).then?.(async (iter) => {
-      for await (const ev of iter) {
-        if (ev.type === "server.connected") await ensureRunning();
-      }
-    }).catch(() => {});
+      try {
+        for await (const ev of iter) {
+          try { if (ev.type === "server.connected") await ensureRunning(); } catch (e) { log(`event handler error: ${e?.message}`); }
+        }
+      } catch (e) { log(`event iterator ended: ${e?.message}`); }
+    }).catch?.((e) => log(`event subscription error: ${e?.message}`));
   },
 };

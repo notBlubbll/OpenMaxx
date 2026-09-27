@@ -1,9 +1,11 @@
 # OpenMaxx — multi-model subagent setup for OpenCode
 
 Routes each kind of work to the cheapest model that can do it well: paid
-models orchestrate, free-tier models search and edit. The primary agent never
-touches code — research fans out through detective, implementation flows
-through coordinator, and every finding lands on disk via a deterministic tool.
+models orchestrate, free-tier models search and edit (default model for
+unspecified agents: `camelai/auto#max`). The primary agent never touches
+code — it forwards every task to `process`; research fans out through
+detective, implementation flows through Execution, and every finding lands
+on disk via a deterministic tool.
 
 Detective:
 
@@ -21,7 +23,7 @@ Editing:
 
 1. Add API keys in `opencode.json`: `agnes-research` + `agnes-execute`
    (https://apihub.agnes-ai.com/v1, separate keys for reads vs writes),
-   `hypercharm` (https://hyper.charm.land/v1), `commandcode`.
+   `hypercharm` (https://hyper.charm.land/v1), `tinyproxy`.
 2. Copy this repo over `%USERPROFILE%\.config\opencode\` (Windows).
 3. Requires OpenCode V2 (`subagent` tool). Restart opencode after any change.
 
@@ -29,33 +31,37 @@ Editing:
 
 | Role | Model |
 |---|---|
-| primary (orchestration) | hypercharm/glm-5.3-flash |
-| detective (research orchestrator) | hypercharm/qwen3.8-flash |
-| research-worker (parallel lookups) | commandcode/meta/muse-spark-1.3-contributor |
-| coordinator (implementation orchestrator) | hypercharm/deepseek-v4.1-flash#high |
-| edit (code edits + builds) | commandcode/meta/muse-spark-1.3-contributor |
-| research (fallback only) | commandcode/meta/muse-spark-1.3-contributor |
-| explore (nested lookups) | commandcode/meta/muse-spark-1.3-contributor |
-| titles | hypercharm/gpt-oss-120b |
+| default (unspecified agents) | camelai/auto#max |
+| process (primary orchestrator) | hypercharm/deepseek-v4-pro-0813#high |
+| detective (research orchestrator) | hypercharm/glm-5.3-flash#high |
+| Execution (implementation orchestrator) | hypercharm/deepseek-v4.1-flash#high |
+| title (session titles) | hypercharm/gemma-4-26b-a4b-it |
+| edit (code edits + builds) | opencode/longcat-2.5-preview-free |
+| research (small lookups / fallback) | tinyproxy/mimo-v2.6-flash-free |
+| research-worker (parallel lookups) | tinyproxy/mimo-v2.6-flash-free |
+| explore (nested lookups) | tinyproxy/meta/muse-spark-1.3-contributor |
 | findings saving | write_findings tool (local, zero cost) |
 
 ```
-Primary (hypercharm/glm-5.3-flash)      receives request, routes ALL research to detective
-  ├── detective (hypercharm/qwen3.8-flash)   research orchestrator
-  │   └── research-worker (commandcode/meta/muse-spark-1.3-contributor)   parallel lookups
-     ├── coordinator (hypercharm/deepseek-v4.1-flash#high)   plans + delegates, cannot edit/shell
-  │   ├── edit (commandcode/meta/muse-spark-1.3-contributor)   applies edits + builds
-  │   └── research (commandcode/meta/muse-spark-1.3-contributor)   fallback for gaps only
-  └── explore (commandcode/meta/muse-spark-1.3-contributor)   nested lookups inside edit
+Primary                                  forwards the parsed payload to process
+  └── process (hypercharm/deepseek-v4-pro-0813#high)   sole orchestrator: only it spawns detective + Execution
+      ├── detective (hypercharm/glm-5.3-flash#high)   research orchestrator
+      │   └── research-worker (tinyproxy/mimo-v2.6-flash-free)   parallel lookups
+      └── Execution (hypercharm/deepseek-v4.1-flash#high)   plans + delegates, cannot edit/shell
+          ├── edit (opencode/longcat-2.5-preview-free)   applies edits + builds
+          │   └── explore (tinyproxy/meta/muse-spark-1.3-contributor)   nested lookups inside edit
+          └── research (tinyproxy/mimo-v2.6-flash-free)   small lookups + fallback gaps
 ```
 
-Rules that matter: primary never spawns `edit`, never researches itself.
-Coordinator can't edit — it only plans and delegates. Workers save findings
+Rules that matter: primary never spawns `edit` or `detective` and never
+researches itself — its only spawn is `process`. `process` is the sole spawner
+of `detective` and `Execution`; `Execution` can't edit — it fans out `edit` and
+may spawn `research`; `edit` may spawn `explore`. Workers save findings
 to `.opencode-findings/` and return path + one-line summary.
 
 ## Proxies (all inline, no extra processes)
 
-- `tinyproxy` (:17300) forwards HyperCharm AND CommandCode traffic (all four providers point at 127.0.0.1:17300/v1), `agnes-proxy` (:8090)
+- `tinyproxy` (:17300) forwards HyperCharm AND tinyproxy-provider traffic (loopback providers point at 127.0.0.1:17300/v1; `camelai`, `qwenapi` and `airouter` call upstream directly), `agnes-proxy` (:8090)
   rotates Agnes keys. Both forward the Bearer header and route through Sleev
   when its gateway is up, direct otherwise.
 - `sleev-gateway` plugin manages the Sleev gateway (:17321, compresses
@@ -66,12 +72,12 @@ to `.opencode-findings/` and return path + one-line summary.
 
 ```
 ~/.config/opencode/
-├── AGENTS.md            # global instructions
+├── AGENTS.md            # global instructions (snapshot may lag; the LIVE ~/.config/opencode/AGENTS.md is authoritative)
 ├── opencode.json        # providers, agents, permissions, MCP servers
 ├── cli.json             # CLI metadata
 ├── package.json         # tooling metadata
-├── agents/              # research, research-worker, detective, edit, coordinator, explore, title
-├── plugins/            # tinyproxy, agnes-proxy, sleev-gateway, edit-tool-fix, grep-fix, rg-fix, mind-automation, task-args-fixer, sse-toolcall-fix.js, zen-responses.js, k2-reasoning-proxy.js
+├── agents/              # process, Execution, research, research-worker, detective, edit, explore, title
+├── plugins/            # dir plugins: tinyproxy, mimocode, muse, agnes-proxy, edit-tool-fix, sleev-gateway, mind-automation, grep-fix, rg-fix, task-args-fixer; loose modules: agnes-bridge.js, k2-reasoning-proxy.js, mimo-bridge.js, sse-toolcall-fix.js, zen-bridge.js, zen-responses.js
 ├── mcp/                 # findings-mcp.cjs (write_findings MCP server, reaches subagents)
 ├── tools/              # edit-ops.js (batch edits), write.js (schema-safe write)
 ├── skills/mind-management/ # memory protocol skill
@@ -91,13 +97,13 @@ Findings also exist as MCP tool `findings_write_findings` because plugin tools d
 opencode agent list
 Select-String "$env:USERPROFILE\.local\share\opencode\log\opencode.log" -Pattern 'message=stream' |
   Select-String 'agent=edit'
-# expect: providerID=commandcode modelID=meta/muse-spark-1.3-contributor
+# expect: providerID=opencode modelID=longcat-2.5-preview-free
 ```
 
 Child (subagent) session titles come VERBATIM from the spawn call's `description` at creation time — there is no auto-retitle, and resume calls never retitle. Always prefix `description` with the type tag so the session tree stays scannable; never tag the primary session itself:
 
 - `[✏️Edit]` — edit
-- `[🤖Coordinate]` — coordinator
+- `[🤖Coordinate]` — Execution
 - `[🔎Research]` — research
 - `[🕵🏼‍♂️Detective]` — detective
 - `[🔎Explore]` — explore
@@ -107,7 +113,8 @@ If a spawn went out untagged, fix it retroactively with `tools.opencode.session_
 
 ## Data note
 
-Edits and research run on CommandCode; heavy agents on HyperCharm — review their terms for
+Free-tier routing (research, research-worker, explore) runs through the
+`tinyproxy` provider; orchestration runs on HyperCharm, edits on the `opencode` provider — review their terms for
 training-data policies. Mind MCP memory is optional and off by default.
 
-> **NOTE:** All API keys in this snapshot are REDACTED placeholders (opencode.json apiKey fields - hypercharm and commandcode included - and plugins/agnes-proxy AGNES_KEYS). The hypercharm model list is glm-5.3-flash (default), deepseek-v4.1-flash (coordinator), qwen3.8-flash (detective), gpt-oss-120b (titles), plus the 5 catalog extras (deepseek-v4-pro-0813, deepseek-v4-flash, glm-5.3, qwen3-next-80b-a3b-instruct, gemma-4-26b-a4b-it). Pruned providers not referenced by the live setup: airouter, camelai, freebuff, ifm, synthetic, xkiro. Restore real values from ~/.config/opencode when deploying.
+> **NOTE:** This mirror is a sanitized snapshot: all API keys and Authorization headers are REDACTED placeholders (opencode.json apiKey fields — camelai, hypercharm, tinyproxy included — and plugins/agnes-proxy AGNES_KEYS). No real key values appear anywhere in this repo. Model routing per the live setup: default `camelai/auto#max`; orchestration and titles on HyperCharm; research/explore on the `tinyproxy` provider. Restore real values from ~/.config/opencode when deploying.

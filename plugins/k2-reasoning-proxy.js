@@ -42,6 +42,12 @@ export default {
 
     async function ensureRunning() {
       try {
+        // DISABLED 2026-09-17: k2-proxy-server-standalone.js no longer exists at
+        // the live path (moved to .opencode-backups); spawning with shell:true
+        // when the script is missing opened an orphan interactive console window
+        // ("Select node ..." cmd waiting for input). The k2/ifm proxy is retired.
+        return;
+        // eslint-disable-next-line no-unreachable
         if (await isUp()) return;
         const child = spawn(resolvedNode, [SERVER_SCRIPT], SPAWN_OPTS);
         child.on("error", (err) => logSpawnError(`spawn error: ${err && err.message}`));

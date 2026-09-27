@@ -173,7 +173,9 @@ function doWrite(args) {
   const key = p.toLowerCase();
   const last = lastWrite.get(key);
   if (last !== undefined && now - last < IDEMPOTENCY_MS) {
-    return { text: "ALREADY WRITTEN (unchanged): " + p + " [v" + BUILD + "] \u2014 SUCCESS - do not rewrite this file", isError: false };
+    return { text: "ALREADY WRITTEN (unchanged): " + p + " [v" + BUILD + "] \u2014 SUCCESS - do not rewrite this file"
+      + "\nFindings file path: " + p
+      + "\nReminder: your final message should be just this path followed by a one-line summary.", isError: false };
   }
   try {
     fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -185,7 +187,15 @@ function doWrite(args) {
     const skip = [false, "false", "0", "no", "off"].indexOf(String(mirrorRaw === undefined ? "" : mirrorRaw).toLowerCase()) >= 0;
     mindMirror(p, body, tagsArg, spaceArg, skip); // T9: async, fire-and-forget — never blocks the reply
     const note = corrected ? " [corrected segment to .opencode-findings]" : "";
-    return { text: stamp("WRITTEN: " + p + note + " (" + Buffer.byteLength(body, "utf8") + " bytes)"), isError: false };
+    // v2026-09-17c: "force" phrasing removed — prescribing an exact final
+    // message made muse-family models stall (they'd refuse, overthink, or
+    // return empty instead of complying). The tool now simply REPORTS the
+    // write result and includes the path plainly; returning the path in the
+    // final message stays the agent's prompt-level job (agent md files carry
+    // the FINAL MESSAGE IS MANDATORY guard).
+    return { text: stamp("WRITTEN: " + p + note + " (" + Buffer.byteLength(body, "utf8") + " bytes)"
+      + "\nFindings file path: " + p
+      + "\nReminder: your final message should be just this path followed by a one-line summary."), isError: false };
   } catch (e) {
     return { text: stamp("WRITE-FAILED: " + p + " :: " + (e.message || String(e))), isError: true };
   }

@@ -9,6 +9,7 @@ import { SseToolCallFix } from '../sse-toolcall-fix.js';
 export default {
   id: "agnes-proxy",
   async setup(ctx) {
+    return;
     const UPSTREAM = "https://apihub.agnes-ai.com";
     const HOST = "127.0.0.1";
     const PORT = 8090;

@@ -1,6 +1,6 @@
 // zen-responses.js — OpenCode V2 plugin (round 3).
-// Goal: force the OpenAI Responses wire for provider `commandcode` / model
-// `meta/muse-spark-1.3-contributor`, so traffic reaches tinyproxy's Zen branch
+// Goal: force the OpenAI Responses wire for provider `tinyproxy` / model
+// `meta/muse-spark-1.3-contributor` and `meta/muse-spark-1.2-contributor` and `mimo-v2.6-flash`, so traffic reaches tinyproxy's Zen branch
 // (/v1/responses) instead of /v1/chat/completions.
 //
 // Root cause being worked around: the project opencode.json overrides the provider's
@@ -14,8 +14,10 @@
 import { appendFileSync } from "node:fs";
 
 const LOG_URL = new URL("./.zen-responses.log", import.meta.url);
-const PROVIDER_ID = "commandcode";
+const PROVIDER_ID = "tinyproxy";
 const MODEL_ID = "meta/muse-spark-1.3-contributor";
+const MODEL_ID_12 = "meta/muse-spark-1.2-contributor";
+const MODEL_ID_MIMO26 = "mimo-v2.6-flash";
 const AISDK_OPENAI_PACKAGE = "aisdk:@ai-sdk/openai";
 let hookCalls = 0;
 
@@ -86,7 +88,7 @@ function languageHook(evt) {
     const hasResponses = !!(evt && evt.sdk && typeof evt.sdk.responses === "function");
     log("HOOK#" + n + " language provider=" + JSON.stringify(providerID) + " model=" + JSON.stringify(modelID) + " sdk.responses=" + hasResponses + " evt={" + safeKeys(evt, 2) + "}");
     if (norm(providerID) !== PROVIDER_ID) return;
-    if (modelID !== MODEL_ID) { log("HOOK#" + n + " provider matched, model mismatch -> no change"); return; }
+    if (modelID !== MODEL_ID && modelID !== MODEL_ID_12 && modelID !== MODEL_ID_MIMO26) { log("HOOK#" + n + " provider matched, model mismatch -> no change"); return; }
     if (!hasResponses) { log("HOOK#" + n + " sdk has no responses() -> cannot switch wire"); return; }
     evt.language = evt.sdk.responses(modelID);
     log("HOOK#" + n + " responses wire SET for " + providerID + "/" + modelID);
@@ -113,7 +115,7 @@ function applyProviderRewrite(c) {
     const mapper = (p) => {
       try {
         log("transform: mapper input id=" + JSON.stringify(p && p.id) + " name=" + JSON.stringify(p && p.name) + " package=" + JSON.stringify(p && p.package) + " keys=[" + safeKeys(p, 1) + "]");
-        if (!p || (p.id !== PROVIDER_ID && norm(p.id) !== PROVIDER_ID && p.name !== "CommandCode")) return p;
+        if (!p || (p.id !== PROVIDER_ID && norm(p.id) !== PROVIDER_ID)) return p;
         if (p.package === AISDK_OPENAI_PACKAGE) { log("transform: package already " + AISDK_OPENAI_PACKAGE); return p; }
         const next = { ...p, package: AISDK_OPENAI_PACKAGE };
         log("transform: rewrite " + JSON.stringify(p.package) + " -> " + AISDK_OPENAI_PACKAGE + " nextKeys=[" + safeKeys(next, 1) + "]");

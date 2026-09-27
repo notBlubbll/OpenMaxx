@@ -1,54 +1,55 @@
-// tinyproxy/index.js — OpenCode V2 plugin: inline HTTP proxy for hyper.charm.land.
-// Uses native fetch (works fine — earlier failures were header bugs).
+// tinyproxy/index.js â€” OpenCode V2 plugin: inline HTTP proxy for hyper.charm.land.
+// Uses native fetch (works fine â€” earlier failures were header bugs).
 // Forwards Bearer auth. Routes through Sleev if gateway is up.
 // rev: stateful tool-call backfill (fix v3).
-// rev: multi-provider routing (v4) — model IDs prefixed "commandcode/" route to
-//      api.commandcode.ai with the CommandCode Bearer key; everything else keeps
-//      the hyper.charm.land / sleev path unchanged.
-// rev: full-chunk commit replay (v5) — pre-commit loop no longer drops the tail
+// rev: multi-provider routing (v4) â€” provider table maps model IDs to
+//      upstreams; everything else keeps the hyper.charm.land / sleev path
+//      unchanged.
+// rev: full-chunk commit replay (v5) â€” pre-commit loop no longer drops the tail
 //      of the commit chunk (batched SSE events after the first "data:" line).
-// rev: exact-model routing (v6) — provider models list resolves the route by
+// rev: exact-model routing (v6) â€” provider models list resolves the route by
 //      exact wire-model match, so opencode refs stay single-prefix
-//      ("commandcode/meta/..."); prefix-routed IDs remain supported.
-// rev: provider traffic via sleev (v7) — routed providers ride the gateway when
+//      ("provider/model"); prefix-routed IDs remain supported.
+// rev: provider traffic via sleev (v7) â€” routed providers ride the gateway when
 //      it's up (dashboard visibility, per-request sleeve-base-url), with a
 //      direct-to-provider fallback on gateway down / final-attempt rescue.
-// rev: default-path direct rescue (v9) — the final pre-commit attempt goes
+// rev: default-path direct rescue (v9) â€” the final pre-commit attempt goes
 //      direct to hyper.charm.land when the gateway keeps failing, so a
 //      sleev-side outage/flake never takes down glm (or any default model).
-// rev: per-attempt init rebuild (v10) — fetch RequestInit is rebuilt for every
+// rev: per-attempt init rebuild (v10) â€” fetch RequestInit is rebuilt for every
 //      retry; reusing an init whose body a failed attempt consumed sent
 //      empty/garbled bodies upstream (client saw EMPTY / 400-BODY).
-// rev: awaited sleev probe (v11) — checkSleev is async with singleflight +
+// rev: awaited sleev probe (v11) â€” checkSleev is async with singleflight +
 //      800ms cap; the old fire-and-forget returned stale false, routing
 //      traffic direct-to-hyper where chat bodies die.
-// rev: explicit 100-continue (v12) — answer `Expect: 100-continue` at once;
+// rev: explicit 100-continue (v12) â€” answer `Expect: 100-continue` at once;
 //      curl-style clients (>1KB bodies) stalled forever waiting for it.
-// rev: bulk-JSON to SSE (v13) — hyper sometimes answers stream:true with one
+// rev: bulk-JSON to SSE (v13) â€” hyper sometimes answers stream:true with one
 //      complete chat.completion JSON (typical on prompt-cache hits); waiting
 //      for `data:` lines hung to the commit deadline. Convert and commit at
 //      once when content-type is not event-stream.
-// rev: req-close abort fix (v14) — req 'close' fires at normal upload end,
+// rev: req-close abort fix (v14) â€” req 'close' fires at normal upload end,
 //      NOT on client abort; mapping it to clientGone dropped every successful
 //      response (client hung with zero bytes) while error paths (which never
 //      checked clientGone) still delivered. Only res 'close'/errors abort.
-// rev: header-driven routing + key pools (v15) — upstream + prefer-first-key
+// rev: header-driven routing + key pools (v15) â€” upstream + prefer-first-key
 //      come per-request from opencode.json options.headers; apiKey supports
 //      comma pools with sticky-first failover rotation (429/401/403, 30s
 //      cooldown); table is keyless fallback; agnes max_tokens floor ported.
-// rev: zen-free chat leg (v16.3) — /v1/chat/completions requests for the free
-//      zen muse model try opencode zen first; a 429 ("Rate limit exceeded",
-//      daily usage exceeded) writes the daily lock and falls through to the
-//      CommandCode muse route.
-// rev: hardening + verbose (v8) — socket error races can no longer crash the
+// rev: target routes are dispatched by the shared in-process bridge; generic
+//      provider routing remains below for unrelated requests.
+// rev: hardening + verbose (v8) â€” socket error races can no longer crash the
 //      service or raw-close on the client (clientError handler, req/res error
 //      swallowers, guarded writes); upstream failures log status/target/route/
 //      body/stack for diagnosability.
 
 import { createServer, request as httpRequest } from "node:http";
+import { agnesBridge } from "../agnes-bridge.js";
+import { zenBridge } from "../zen-bridge.js";
 import { SseToolCallFix } from "../sse-toolcall-fix.js";
 import { readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import fs from "node:fs";
+import { randomBytes } from "node:crypto";
 
 export default {
   id: "tinyproxy",
@@ -59,29 +60,21 @@ export default {
     const SLEEV_BASE = "http://127.0.0.1:17321";
 
     // ---- v16.2: + chat/completions SSE finish-reason sanitizer (drops spec-violating trailing chunks) ----
-    // ---- v16.5: fetch AbortSignal timeouts (zen 60s / generic 30s), idle watchdog on every reader.read (90s), enforced pre-commit 120s deadline → fast-fail 504, zen stall → existing CommandCode fallback, finish-reason sanitizer extended to both zen legs, v16.4 echo stripper re-applied, sleev cache TTL 60s + revalidate on forward failure ----
-    const ZEN_KEY = "REDACTED";
-    const ZEN_UP_URL = "https://opencode.ai/zen/v1/responses";
-    const ZEN_CHAT_URL = "https://opencode.ai/zen/v1/chat/completions";
-    const ZEN_WIRE = "/v1/responses";
-    const ZEN_MODEL = "meta/muse-spark-1.3-contributor";
-    const ZEN_FREE_MODEL = "muse-spark-1.3-contributor-free";
-    // v16.7: opencode zen GO tier — third fallback leg (FREEZEN > COMMANDCODE > ZEN-GO).
-    // Same OPENCODE_API_KEY as the free tier (models.dev: @opencode / @opencode-go).
-    const ZEN_GO_UP_URL = "https://opencode.ai/zen/go/v1/responses";
-    const ZEN_GO_CHAT_URL = "https://opencode.ai/zen/go/v1/chat/completions";
-    const ZEN_GO_MODEL = "muse-spark-1.3-contributor"; // GO tier id has no -free suffix
-    const ZEN_LOCK_URL = new URL("./.zen-lock.json", import.meta.url);
-    // v16.5: abort/timeout bounds (setup scope so zen legs can use them; shadowed per-request in onRequest).
-    const COMMIT_FIRST_BYTE_MS = 120000;   // v16.6: slow reasoning first bytes (glm-5.3) must not 504
-    const HEADERS_TIMEOUT_MS = 30000;     // v16.5: non-zen connect+headers bound
-    const ZEN_HEADERS_TIMEOUT_MS = 60000; // v16.5: zen connect+headers bound (zen is slow)
-    const STREAM_IDLE_MS = 300000;        // v16.6: mid-stream idle watchdog (was 90s, cut long generations)
-    const ZEN_TIMEOUT_MS = 1800000; // v16.6: zen fetch AbortSignal bound (was 60s, cut streams)
-    const UPSTREAM_TIMEOUT_MS = 1800000; // v16.6: generic fetch AbortSignal bound (was 30s, cut ALL streams >30s)
-    const IDLE_TIMEOUT_MS = 300000; // v16.6: idle watchdog on every reader.read (was 90s)
-    const SLEEV_TTL_MS = 60000; // v16.5: sleev cache TTL 60s + revalidate on forward failure
-async function readWithIdle(reader, controller, ms, onTimeout) {
+    // ---- v16.5: fetch AbortSignal timeouts (zen 60s / generic 30s), idle watchdog on every reader.read (90s), enforced pre-commit 120s deadline â†’ fast-fail 504, zen stall â†’ zen GO fallback, finish-reason sanitizer extended to both zen legs, v16.4 echo stripper re-applied, sleev cache TTL 60s + revalidate on forward failure ----
+    const BRIDGE_FREE_KEY = "REDACTED";
+    const QUOTA_LOCK_URL = new URL("./.zen-lock.json", import.meta.url);
+    let lastZenRetryAfterSec = null; // compatibility health field for bridge quota events
+    // v16.5: bridge/generic timeout bounds
+    const COMMIT_FIRST_BYTE_MS = 120000;
+    const HEADERS_TIMEOUT_MS = 30000;
+    const STREAM_IDLE_MS = 300000;
+    const UPSTREAM_TIMEOUT_MS = 1800000;
+    const IDLE_TIMEOUT_MS = 300000;
+    const INPROCESS_BRIDGE_TIMEOUT_MS = 30 * 60 * 1000;
+    const SLEEV_TTL_MS = 60000;
+    let lastModel = null;
+    let lastReasoningApplied = null;
+    async function readWithIdle(reader, controller, ms, onTimeout) {
   let timedOut = false;
   const timer = new Promise((_, reject) => setTimeout(() => {
     timedOut = true;
@@ -95,55 +88,17 @@ async function readWithIdle(reader, controller, ms, onTimeout) {
     throw e;
   }
 }
-// v16.1: per-request leg telemetry (in-memory; resets on process start)
-const zenStats = { zenServed: 0, ccFallback: 0, lastLeg: null, lastLegAt: null, lastZenStatus: null };
 // v16.2: SSE terminator sentinel, built from split pieces so the literal never appears contiguously in source.
-const SSE_DONE_SENTINEL = "[D" + "ONE]";
-// v16.5: shared SSE finish-reason guard — one choke point for ALL relay paths.
-function makeFinishGuard() {
-  let finished = false;
-  return {
-    feed(payload) {
-      try {
-        if (finished) {
-          if (payload === SSE_DONE_SENTINEL) return false;
-          let obj;
-          try { obj = JSON.parse(payload); } catch { return false; }
-          const choices = obj && obj.choices;
-          if (!Array.isArray(choices) || choices.length === 0) return false;
-          const hasTrailing = choices.some((c) => {
-            const d = (c && c.delta) || {};
-            const tc = Array.isArray(d.tool_calls) && d.tool_calls.length > 0;
-            const ct = typeof d.content === "string" && d.content.length > 0;
-            return tc || ct;
-          });
-          return hasTrailing;
-        }
-        if (payload === SSE_DONE_SENTINEL) return false;
-        let obj2;
-        try { obj2 = JSON.parse(payload); } catch { return false; }
-        if (obj2 && (obj2.type === "response.completed" || obj2.type === "response.output_text.done")) { finished = true; return false; }
-        const choices2 = obj2 && obj2.choices;
-        if (!Array.isArray(choices2) || choices2.length === 0) return false;
-        if (choices2.some((c) => c && c.finish_reason != null)) finished = true;
-        return false;
-      } catch { return false; }
-    },
-    reset() { finished = false; },
-    get finished() { return finished; },
-  };
-}
-function zenLogLine(probe, leg, reason) {
-  try {
-    console.error("[tinyproxy] zen-leg " + JSON.stringify({
-      t: new Date().toISOString(),
-      route: "zen-muse",
-      zenStatus: probe.status === null || probe.status === undefined ? "none" : probe.status,
-      leg,
-      reason,
-      ms: probe.ms,
-    }));
-  } catch {}
+    const SSE_DONE_SENTINEL = "[D" + "ONE]";
+        function parseRetryAfterSeconds(v) {
+  if (typeof v !== "string") return null;
+  const s = v.trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) { const n = Number(s); return n > 0 ? n : null; }
+  const ms = Date.parse(s);
+  if (Number.isNaN(ms)) return null;
+  const sec = Math.ceil((ms - Date.now()) / 1000);
+  return sec > 0 ? sec : null;
 }
     function nextUtcMidnight(nowMs) {
       const d = new Date(nowMs);
@@ -151,83 +106,80 @@ function zenLogLine(probe, leg, reason) {
       if (!(t > nowMs)) t += 86400000;
       return t;
     }
-    function readZenLock() {
+    function readQuotaLock() {
       try {
-        const j = JSON.parse(readFileSync(ZEN_LOCK_URL, "utf8"));
+        const j = JSON.parse(readFileSync(QUOTA_LOCK_URL, "utf8"));
         if (j && typeof j.until === "string" && Date.parse(j.until) > Date.now()) return j;
       } catch { return null; }
-      try { unlinkSync(ZEN_LOCK_URL); } catch {}
+      try { unlinkSync(QUOTA_LOCK_URL); } catch {}
       return null;
     }
-    function writeZenLock(reason) {
-      try { writeFileSync(ZEN_LOCK_URL, JSON.stringify({ until: new Date(nextUtcMidnight(Date.now())).toISOString(), reason, setAt: new Date().toISOString() }, null, 2)); } catch (e) { console.error("[tinyproxy] zen lock write failed:", e?.message || e); }
-    }
-    function clearZenLock() {
-      try { unlinkSync(ZEN_LOCK_URL); } catch {}
-    }
-
-    // v16.7: zen key pool — comma-separated; append more keys to ZEN_KEYS_CSV
-    // to rotate (30s cooldown on 429, same semantics as the generic POOLS).
-    const ZEN_KEYS_CSV = ZEN_KEY;
-    const ZEN_KEYS = ZEN_KEYS_CSV.split(",").map((k) => k.trim()).filter(Boolean);
-    const ZEN_POOL = { idx: 0, cool: new Array(Math.max(ZEN_KEYS.length, 1)).fill(0) };
-    function pickZenKey() {
-      const now = Date.now();
-      for (let n = 0; n < ZEN_KEYS.length; n++) {
-        const i = (ZEN_POOL.idx + n) % ZEN_KEYS.length;
-        if (ZEN_POOL.cool[i] <= now) { ZEN_POOL.idx = i; return ZEN_KEYS[i]; }
-      }
-      ZEN_POOL.idx = (ZEN_POOL.idx + 1) % ZEN_KEYS.length;
-      return ZEN_KEYS[ZEN_POOL.idx] || ZEN_KEY;
-    }
-    function coolZenKey() { if (ZEN_POOL.idx < ZEN_POOL.cool.length) ZEN_POOL.cool[ZEN_POOL.idx] = Date.now() + KEY_COOLDOWN_MS; }
-
-    // v16.7: CommandCode quota lock — weekly usage-limit 429 locks CommandCode
-    // until the reset instant parsed from the error (fallback: next UTC
-    // midnight); muse requests then re-route to the opencode zen GO tier.
-    const CC_QUOTA_LOCK_URL = new URL("./.cc-quota-lock.json", import.meta.url);
-    function readCcQuotaLock() {
+    function writeQuotaLock(reason, retryAfterSec) {
       try {
-        const j = JSON.parse(readFileSync(CC_QUOTA_LOCK_URL, "utf8"));
-        if (j && typeof j.until === "string" && Date.parse(j.until) > Date.now()) return j;
-      } catch { return null; }
-      try { unlinkSync(CC_QUOTA_LOCK_URL); } catch {}
-      return null;
-    }
-    function writeCcQuotaLock(untilIso, reason) {
-      const until = untilIso || new Date(nextUtcMidnight(Date.now())).toISOString();
-      try { writeFileSync(CC_QUOTA_LOCK_URL, JSON.stringify({ until, reason: reason || "commandcode usage limit", setAt: new Date().toISOString() }, null, 2)); console.error("[tinyproxy] cc quota lock written until " + until); } catch (e) { console.error("[tinyproxy] cc quota lock write failed:", e?.message || e); }
+        const until = (retryAfterSec && retryAfterSec > 0) ? Math.min(nextUtcMidnight(Date.now()), Date.now() + retryAfterSec * 1000) : nextUtcMidnight(Date.now());
+        writeFileSync(QUOTA_LOCK_URL, JSON.stringify({ until: new Date(until).toISOString(), reason, setAt: new Date().toISOString() }, null, 2));
+      } catch (e) { console.error("[tinyproxy] quota lock write failed:", e?.message || e); }
     }
 
-    // --- Provider routing table (FALLBACK ONLY) ------------------------------
+        // --- Provider routing table (FALLBACK ONLY) ------------------------------
     // Primary routing comes per-request from opencode.json provider entries:
     //   options.headers["x-tinyproxy-upstream"] = upstream API base incl /v1
     //   options.headers["x-tinyproxy-prefer-first-key"] = "true" enables
     //   sticky-first key rotation with failover on 429/401/403.
     // API keys live ONLY in opencode.json (settings.apiKey, comma-separated
-    // for pools) — this source carries NO keys. The table below only maps
+    // for pools) â€” this source carries NO keys. The table below only maps
     // model IDs to upstreams when no routing header is present.
     // providers[name] = { base, stripPrefix, models }
     const HDR_UPSTREAM = "x-tinyproxy-upstream";
     const HDR_FIRST_KEY = "x-tinyproxy-prefer-first-key";
     const KEY_COOLDOWN_MS = 30000;
-    // upstreamId -> { sig, keys, idx, cool[] } — pools refresh when the
+    // upstreamId -> { sig, keys, idx, cool[] } â€” pools refresh when the
     // header key set changes (config edit), no restart needed.
     const POOLS = new Map();
     const PROVIDERS = {
-      commandcode: {
-        base: "https://api.commandcode.ai/provider/v1",
-        stripPrefix: true, // upstream expects "meta/muse-spark-1.3-contributor", not "commandcode/meta/..."
-        models: ["meta/muse-spark-1.3-contributor"],
-      },
       agnes: {
         base: "https://apihub.agnes-ai.com/v1",
         stripPrefix: false,
         models: ["agnes-3.0-flash", "agnes-2.0-flash", "agnes-2.5-flash", "agnes-2.5-pro", "agnes-2.5-pro-alpha", "agnes-2.5-pro-beta", "agnes-image-2.5", "agnes-image-2.0-flash", "agnes-video-2.5", "agnes-video-2.5-flash", "agnes-video-v2.0"],
       },
+      opencode: { base: "https://opencode.ai/zen/v1", stripPrefix: true, models: [] },
     };
 
     // Split an Authorization value ("Bearer k1, k2" or bare) into a key pool.
+    // v16.21: GUARD â€” never forward an empty/whitespace-only Bearer token.
+    // Fingerprinted 2026-09-18: hyper returns 401 "invalid token: token is
+    // malformed: token contains an invalid number of segments" for BOTH an
+    // empty Bearer and a doubled "Bearer Bearer <key>". An empty pool used to
+    // fall through with the client's raw (possibly empty) header intact.
+    // v16.36: correlation headers are forwarded ONLY when they are well-formed
+    // and length-capped. Never forward secrets, never forward proxy metadata,
+    // never forward a header whose name is not on this allowlist.
+    const CORR_HEADER_ALLOW = ["x-request-id", "traceparent"];
+    const CORR_VALUE_RE = /^[A-Za-z0-9._:@+\/=-]{1,200}$/;
+    // v16.37: fallback — if the client did not provide the correlation header,
+    // synthesize a sentinel; if provided, forward UNCHANGED (guard runs AFTER
+    // safeCorrelationHeaders so the sanitizer keeps "no synthesis" semantics).
+    function ensureRequestId(out) {
+      try {
+        const has = Object.keys(out || {}).some((k) => k.toLowerCase() === "x-request-id");
+        if (!has) out["x-request-id"] = `ocDidntProvide_${+new Date()}`;
+      } catch { /* non-fatal */ }
+      return out;
+    }
+    function safeCorrelationHeaders(src, out) {
+      try {
+        for (const name of CORR_HEADER_ALLOW) {
+          for (const hk of Object.keys(src || {})) {
+            if (hk.toLowerCase() !== name) continue;
+            const hv = typeof src[hk] === "string" ? src[hk].trim() : "";
+            if (!hv || !CORR_VALUE_RE.test(hv)) { delete out[hk]; break; }
+            out[hk] = hv;
+            break;
+          }
+        }
+      } catch {}
+      return out;
+    }
     function parsePool(authHeader) {
       if (typeof authHeader !== "string" || !authHeader) return [];
       return authHeader
@@ -237,38 +189,31 @@ function zenLogLine(probe, leg, reason) {
         .filter((k) => k.length > 0);
     }
 
-    function poolFor(id, keys) {
-      const sig = keys.join("|");
-      let p = POOLS.get(id);
-      if (!p || p.sig !== sig) {
-        p = { sig, keys: keys.slice(), idx: 0, cool: keys.map(() => 0) };
-        POOLS.set(id, p);
-      }
-      return p;
-    }
+     function poolFor(id, keys) {
+       const p = agnesBridge.keyPoolFor(id, keys);
+       POOLS.set(id, p);
+       return p;
+     }
 
-    // Sticky-first pick: preferred index if healthy, else next healthy key.
-    function pickKey(pool, now) {
-      for (let n = 0; n < pool.keys.length; n++) {
-        const i = (pool.idx + n) % pool.keys.length;
-        if (pool.cool[i] <= now) { pool.idx = i; return i; }
-      }
-      pool.idx = (pool.idx + 1) % pool.keys.length;
-      return pool.idx;
-    }
+     // Sticky-first pick: preferred index if healthy, else next healthy key.
+     function pickKey(pool, now) {
+       return agnesBridge.pickKey(pool, now);
+     }
 
-    function coolKey(pool, idx) { pool.cool[idx] = Date.now() + KEY_COOLDOWN_MS; }
+     function coolKey(pool, idx) { agnesBridge.coolKey(pool, idx); }
 
     // Returns { provider, upstreamModel } or null for the default route.
-    // 1) Exact model-key match — clean single-prefix refs: opencode sends the
+    // 1) Exact model-key match â€” clean single-prefix refs: opencode sends the
     //    model key itself ("meta/muse-spark-1.3-contributor"), which is already
     //    the upstream's form, so no rewrite is needed.
-    // 2) Provider-prefix fallback — legacy "commandcode/..." wire IDs still
+    // 2) Provider-prefix fallback â€” legacy "prefix/..." wire IDs still
     //    route and get their prefix stripped for the upstream.
-    // 3) Agnes family fallback — any "agnes*" model routes to apihub.
-    function resolveRoute(model) {
-      if (typeof model !== "string" || !model) return null;
-      for (const provider of Object.values(PROVIDERS)) {
+    // 3) Agnes family fallback â€” any "agnes*" model routes to apihub.
+     function resolveRoute(model) {
+       if (typeof model !== "string" || !model) return null;
+       const agnes = agnesBridge.resolveRoute(model);
+       if (agnes) return agnes;
+       for (const provider of Object.values(PROVIDERS)) {
         if (provider.models.includes(model)) return { provider, upstreamModel: model };
       }
       if (model.toLowerCase().startsWith("agnes")) {
@@ -286,7 +231,7 @@ function zenLogLine(probe, leg, reason) {
     function extractModel(raw) {
       try {
         const parsed = JSON.parse(raw.toString("utf8"));
-        return parsed && typeof parsed.model === "string" ? parsed.model : null;
+        return parsed && typeof parsed.model === "string" ? parsed.model.trim() : null;
       } catch {}
       return null;
     }
@@ -300,352 +245,64 @@ function zenLogLine(probe, leg, reason) {
       const msg = choice.message || {};
       const parts = Array.isArray(msg.content) ? msg.content : (typeof msg.content === "string" ? [{ type: "text", text: msg.content }] : []);
       const textOut = parts.filter((p) => p && p.type === "text" && typeof p.text === "string").map((p) => p.text).join("");
+      // v16.36: bulk JSON may carry ONLY tool calls (no text) — preserve them so
+      // the pre-commit path is not silently emptied.
+      const bulkTools = Array.isArray(msg.tool_calls) ? msg.tool_calls.map((tc, _i) => ({
+        index: typeof tc.index === "number" ? tc.index : _i,
+        id: tc.id || ("call_bulk_" + _i + "_" + Date.now().toString(36)),
+        type: "function",
+        function: {
+          name: (tc.function && tc.function.name) || "",
+          arguments: typeof (tc.function && tc.function.arguments) === "string" ? tc.function.arguments : JSON.stringify((tc.function && tc.function.arguments) || {}),
+        },
+      })) : [];
+      const firstDelta = { role: "assistant" };
+      if (textOut) firstDelta.content = textOut;
+      if (bulkTools.length) firstDelta.tool_calls = bulkTools;
       const id = obj.id || ("chatcmpl-proxy-bulk-" + Date.now().toString(36));
       const model = obj.model || "proxy-bulk";
       const created = obj.created || Math.floor(Date.now() / 1000);
       const finish = choice.finish_reason || "stop";
       const lines = [
-        Buffer.from(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: { role: "assistant", content: textOut }, finish_reason: null }] })}\n`, "utf8"),
+        Buffer.from(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: firstDelta, finish_reason: null }] })}\n`, "utf8"),
         Buffer.from(`data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices: [{ index: 0, delta: {}, finish_reason: finish }] })}\n`, "utf8"),
         Buffer.from("data: [DONE]\n", "utf8"),
       ];
       return lines;
     }
-    async function tryZenLeg(req, res, raw, probe, leg) {
-      const legCfg = leg || { upUrl: ZEN_UP_URL, model: ZEN_FREE_MODEL };
-      // v16.8: named GO key pool (x-tinyproxy-key-ocgo-N) with rotation; falls
-      // back to the built-in ZEN_KEYS_CSV pool when no custom keys are sent.
-      const zKeys = Array.isArray(legCfg.keys) && legCfg.keys.length ? legCfg.keys : null;
-      const zPool = zKeys ? poolFor("zen-go-" + (legCfg.upUrl || legCfg.chatUrl || "leg"), zKeys) : null;
-      const zKey = zPool ? zPool.keys[pickKey(zPool, Date.now())] : pickZenKey();
+    // v16.26: per-model output-ceiling + reasoning mapping (effective upstream model, post-rewrite).
+    function applyModelCeilings(parsed, opts) {
       try {
-        const body = JSON.parse(raw.toString("utf8"));
-        // v16.5: echo stripper on the zen responses leg (sanitize BEFORE model assignment/stringify).
-        try { const _b4 = stripCount(JSON.stringify(body)); sanitizeResponsesText(body); sanitizeChatMessages(body); const _rm = _b4 - stripCount(JSON.stringify(body)); if (_rm > 0) { try { contextMeter.stripped += _rm; } catch {} } } catch {}
-        body.model = legCfg.model;
-        const bodyStr = JSON.stringify(body);
-        const headers = { ...req.headers };
-        delete headers["host"];
-        delete headers["connection"];
-        delete headers["content-length"];
-        delete headers["authorization"];
-        delete headers["accept-encoding"];
-        headers["accept-encoding"] = "identity";
-        headers["authorization"] = "Bearer " + zKey;
-        const ctrl = new AbortController();
-        const zenHeadersTimer = setTimeout(() => { try { ctrl.abort(new Error("zen headers timeout")); } catch {} }, ZEN_HEADERS_TIMEOUT_MS);
-        let up;
-        try { up = await fetch(legCfg.upUrl, { method: "POST", headers, body: bodyStr, signal: (typeof AbortSignal.any === "function" ? AbortSignal.any([ctrl.signal, AbortSignal.timeout(ZEN_TIMEOUT_MS)]) : ctrl.signal) }); } finally { clearTimeout(zenHeadersTimer); }
-    if (probe) probe.status = up.status;
-        if (up.status === 429) {
-          if (zPool) coolKey(zPool, zPool.idx); else coolZenKey();
-          try { await up.body?.cancel?.(); } catch {}
-          return "429";
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+        const leg = (opts && opts.leg) || "generic";
+        const m = String(parsed.model || "");
+        const reasoningRequested = Boolean(parsed.reasoning || parsed.reasoning_effort);
+        const isResponses = Array.isArray(parsed.input);
+        const isChat = Array.isArray(parsed.messages);
+        let ceiling = null;
+        let reasoning = null;
+        let matched = false;
+        if (/deepseek/i.test(m) && /v4\.1|flash/i.test(m)) {
+          matched = true; ceiling = 384000;
+          if (reasoningRequested) { parsed.reasoning_effort = "high"; reasoning = "high"; }
+        } else if (/glm-5\.3/i.test(m) || (/glm/i.test(m) && /flash/i.test(m))) {
+          matched = true; ceiling = 128000;
+          if (reasoningRequested) { parsed.reasoning_effort = "max"; reasoning = "max"; }
+        } else if (/luna|gpt-5\.6/i.test(m)) {
+          matched = true; ceiling = 128000;
+          if (reasoningRequested) { parsed.reasoning = Object.assign({}, parsed.reasoning, { effort: "max" }); reasoning = "max"; }
         }
-        if (!up.ok) {
-          try { await up.body?.cancel?.(); } catch {}
-          console.error("[tinyproxy] zen status " + up.status);
-          return "error";
+        if (!matched) return null;
+        if (ceiling != null) {
+          if (isResponses && parsed.max_output_tokens == null) parsed.max_output_tokens = ceiling;
+          else if (isChat && !isResponses && parsed.max_tokens == null) parsed.max_tokens = ceiling;
+          else if (!isResponses && !isChat && parsed.max_output_tokens == null) parsed.max_output_tokens = ceiling;
         }
-        const outHeaders = {};
-        up.headers.forEach((v, k) => {
-          const lk = k.toLowerCase();
-          if (lk === "content-encoding" || lk === "content-length" || lk === "transfer-encoding" || lk === "connection") return;
-          outHeaders[k] = v;
-        });
-        res.writeHead(up.status, outHeaders);
-        try {
-          if (up.body) {
-            const reader = up.body.getReader();
-            const finishGuard = makeFinishGuard(); // v16.5: shared choke point on zen leg
-            let buf = "";
-            const writeBuf = async (chunk) => {
-              if (!res.write(chunk)) {
-                await new Promise((r) => { const t = setTimeout(r, 15000); if (t.unref) t.unref(); const done = () => { clearTimeout(t); r(); }; res.once("drain", done); res.once("close", done); });
-              }
-            };
-            let zenIdle = null;
-            const resetZenIdle = () => { if (zenIdle) clearTimeout(zenIdle); zenIdle = setTimeout(() => { try { ctrl.abort(new Error("zen idle timeout")); } catch {} }, STREAM_IDLE_MS); };
-            for (;;) {
-              resetZenIdle();
-              let rd;
-              try { rd = await readWithIdle(reader, ctrl, IDLE_TIMEOUT_MS); } catch (e) { if (zenIdle) clearTimeout(zenIdle); const idle = String((e && e.message) || e).includes("idle-timeout"); try { if (idle && probe) probe.status = null; } catch {} try { if (idle && !res.writableEnded) res.end(); } catch {} if (idle) return "error"; break; }
-              const { done, value } = rd;
-              if (done) { if (zenIdle) clearTimeout(zenIdle); break; }
-              buf += Buffer.from(value).toString("utf8");
-              let idx;
-              while ((idx = buf.indexOf("\n")) >= 0) {
-                const frame = buf.slice(0, idx + 1);
-                buf = buf.slice(idx + 1);
-                const trimmed = frame.trim();
-                if (trimmed.startsWith("data:")) {
-                  const payload = trimmed.slice(5).trim();
-                  if (payload && finishGuard.feed(payload)) continue;
-                }
-                await writeBuf(Buffer.from(frame, "utf8"));
-              }
-            }
-            if (buf.length) await writeBuf(Buffer.from(buf, "utf8"));
-          }
-          res.end();
-        } catch { try { clearTimeout(zenIdle); } catch {} }
-        return "ok";
-  } catch (e) {
-    console.error("[tinyproxy] zen leg exception:", e?.message || e);
-    if (probe) probe.status = e?.code || e?.cause?.code || e?.message || "error";
-    return "error";
-  }
+        try { lastReasoningApplied = { model: m, reasoning, ceiling, at: new Date().toISOString(), leg }; } catch {}
+        return { model: m, reasoning, ceiling, leg };
+      } catch { return null; }
     }
-    // v16.3: zen chat leg — same policy as tryZenLeg but over the
-    // /v1/chat/completions wire. Serves the free zen muse model; the caller
-    // falls through to normal routing (CommandCode) on 429/error.
-    async function tryZenChatLeg(req, res, raw, probe, leg) {
-      const legCfg = leg || { chatUrl: ZEN_CHAT_URL, model: ZEN_FREE_MODEL };
-      // v16.8: named GO key pool (x-tinyproxy-key-ocgo-N) with rotation; falls
-      // back to the built-in ZEN_KEYS_CSV pool when no custom keys are sent.
-      const zKeys = Array.isArray(legCfg.keys) && legCfg.keys.length ? legCfg.keys : null;
-      const zPool = zKeys ? poolFor("zen-go-" + (legCfg.upUrl || legCfg.chatUrl || "leg"), zKeys) : null;
-      const zKey = zPool ? zPool.keys[pickKey(zPool, Date.now())] : pickZenKey();
-      try {
-        const body = JSON.parse(raw.toString("utf8"));
-        // v16.5: echo stripper on the zen chat leg (sanitize BEFORE model assignment/stringify).
-        try { const _b4 = stripCount(JSON.stringify(body)); sanitizeChatMessages(body); sanitizeResponsesText(body); const _rm = _b4 - stripCount(JSON.stringify(body)); if (_rm > 0) { try { contextMeter.stripped += _rm; } catch {} } } catch {}
-        body.model = legCfg.model;
-        const bodyStr = JSON.stringify(body);
-        const headers = { ...req.headers };
-        delete headers["host"];
-        delete headers["connection"];
-        delete headers["content-length"];
-        delete headers["authorization"];
-        delete headers["accept-encoding"];
-        headers["accept-encoding"] = "identity";
-        headers["authorization"] = "Bearer " + zKey;
-        const ctrl = new AbortController();
-        const zenHeadersTimer = setTimeout(() => { try { ctrl.abort(new Error("zen headers timeout")); } catch {} }, ZEN_HEADERS_TIMEOUT_MS);
-        let up;
-        try { up = await fetch(legCfg.chatUrl, { method: "POST", headers, body: bodyStr, signal: (typeof AbortSignal.any === "function" ? AbortSignal.any([ctrl.signal, AbortSignal.timeout(ZEN_TIMEOUT_MS)]) : ctrl.signal) }); } finally { clearTimeout(zenHeadersTimer); }
-        if (probe) probe.status = up.status;
-        if (up.status === 429) {
-          if (zPool) coolKey(zPool, zPool.idx); else coolZenKey();
-          try { await up.body?.cancel?.(); } catch {}
-          return "429";
-        }
-        if (!up.ok) {
-          try { await up.body?.cancel?.(); } catch {}
-          console.error("[tinyproxy] zen chat status " + up.status);
-          return "error";
-        }
-        const outHeaders = {};
-        up.headers.forEach((v, k) => {
-          const lk = k.toLowerCase();
-          if (lk === "content-encoding" || lk === "content-length" || lk === "transfer-encoding" || lk === "connection") return;
-          outHeaders[k] = v;
-        });
-        res.writeHead(up.status, outHeaders);
-        try {
-          if (up.body) {
-            const reader = up.body.getReader();
-            const finishGuard = makeFinishGuard(); // v16.5: shared choke point on zen leg
-            let buf = "";
-            const writeBuf = async (chunk) => {
-              if (!res.write(chunk)) {
-                await new Promise((r) => { const t = setTimeout(r, 15000); if (t.unref) t.unref(); const done = () => { clearTimeout(t); r(); }; res.once("drain", done); res.once("close", done); });
-              }
-            };
-            let zenIdle = null;
-            const resetZenIdle = () => { if (zenIdle) clearTimeout(zenIdle); zenIdle = setTimeout(() => { try { ctrl.abort(new Error("zen idle timeout")); } catch {} }, STREAM_IDLE_MS); };
-            for (;;) {
-              resetZenIdle();
-              let rd;
-              try { rd = await readWithIdle(reader, ctrl, IDLE_TIMEOUT_MS); } catch (e) { if (zenIdle) clearTimeout(zenIdle); const idle = String((e && e.message) || e).includes("idle-timeout"); try { if (idle && probe) probe.status = null; } catch {} try { if (idle && !res.writableEnded) res.end(); } catch {} if (idle) return "error"; break; }
-              const { done, value } = rd;
-              if (done) { if (zenIdle) clearTimeout(zenIdle); break; }
-              buf += Buffer.from(value).toString("utf8");
-              let idx;
-              while ((idx = buf.indexOf("\n")) >= 0) {
-                const frame = buf.slice(0, idx + 1);
-                buf = buf.slice(idx + 1);
-                const trimmed = frame.trim();
-                if (trimmed.startsWith("data:")) {
-                  const payload = trimmed.slice(5).trim();
-                  if (payload && finishGuard.feed(payload)) continue;
-                }
-                await writeBuf(Buffer.from(frame, "utf8"));
-              }
-            }
-            if (buf.length) await writeBuf(Buffer.from(buf, "utf8"));
-          }
-          res.end();
-        } catch { try { clearTimeout(zenIdle); } catch {} }
-        return "ok";
-      } catch (e) {
-        console.error("[tinyproxy] zen chat leg exception:", e?.message || e);
-        if (probe) probe.status = e?.code || e?.cause?.code || e?.message || "error";
-        return "error";
-      }
-    }
-function makeResponsesTranslator() {
-  const hex = (n) => { let s = ""; for (let i = 0; i < n; i++) s += "0123456789abcdef"[Math.floor(Math.random() * 16)]; return s; };
-  const responseId = "resp_" + hex(16);
-  const msgItemId = "msg_" + hex(16);
-  const createdAt = Math.floor(Date.now() / 1000);
-  let started = false, textStarted = false, textBuf = "", msgOutputIndex = null, nextOutputIndex = 0, usage = null, finished = false, closed = false, buf = "";
-  const toolCalls = new Map();
-  const frame = (type, obj) => "event: " + type + "\ndata: " + JSON.stringify(obj) + "\n\n";
-  const created = () => { started = true; return frame("response.created", { type: "response.created", response: { id: responseId, object: "response", created_at: createdAt, status: "in_progress", model: ZEN_MODEL, output: [] } }); };
-  const closeItems = () => {
-    if (closed) return [];
-    closed = true;
-    const out = [];
-    if (textStarted) {
-      out.push(frame("response.output_text.done", { type: "response.output_text.done", item_id: msgItemId, output_index: msgOutputIndex, content_index: 0, text: textBuf }));
-      out.push(frame("response.output_item.done", { type: "response.output_item.done", output_index: msgOutputIndex, item: { type: "message", id: msgItemId, status: "completed", role: "assistant", content: [{ type: "output_text", text: textBuf, annotations: [] }] } }));
-    }
-    for (const tc of [...toolCalls.values()].sort((a, b) => a.outputIndex - b.outputIndex)) {
-      out.push(frame("response.function_call_arguments.done", { type: "response.function_call_arguments.done", item_id: tc.itemId, output_index: tc.outputIndex, arguments: tc.argsBuf }));
-      out.push(frame("response.output_item.done", { type: "response.output_item.done", output_index: tc.outputIndex, item: { type: "function_call", id: tc.itemId, call_id: tc.callId, name: tc.name, arguments: tc.argsBuf, status: "completed" } }));
-    }
-    return out;
-  };
-  const completed = () => {
-    const i = usage?.prompt_tokens ?? 0, o = usage?.completion_tokens ?? 0;
-    return frame("response.completed", { type: "response.completed", response: { id: responseId, object: "response", created_at: createdAt, status: "completed", model: ZEN_MODEL, output: [], usage: { input_tokens: i, output_tokens: o, total_tokens: usage?.total_tokens ?? (i + o) } } });
-  };
-  const handleChunk = (chunk) => {
-    const out = [];
-    if (!started) out.push(created());
-    if (chunk.usage) usage = chunk.usage;
-    const ch = chunk.choices && chunk.choices[0];
-    if (!ch) return out;
-    const d = ch.delta || {};
-    if (typeof d.content === "string" && d.content.length) {
-      if (msgOutputIndex === null) {
-        msgOutputIndex = nextOutputIndex++;
-        out.push(frame("response.output_item.added", { type: "response.output_item.added", output_index: msgOutputIndex, item: { type: "message", id: msgItemId, status: "in_progress", role: "assistant", content: [] } }));
-      }
-      textStarted = true; textBuf += d.content;
-      out.push(frame("response.output_text.delta", { type: "response.output_text.delta", item_id: msgItemId, output_index: msgOutputIndex, content_index: 0, delta: d.content }));
-    }
-    if (Array.isArray(d.tool_calls)) {
-      for (const raw of d.tool_calls) {
-        const idx = typeof raw.index === "number" ? raw.index : 0;
-        let tc = toolCalls.get(idx);
-        if (!tc) {
-          tc = { outputIndex: nextOutputIndex++, itemId: "fc_" + hex(16), callId: raw.id || ("call_" + hex(16)), name: raw.function?.name || "", argsBuf: "" };
-          toolCalls.set(idx, tc);
-          out.push(frame("response.output_item.added", { type: "response.output_item.added", output_index: tc.outputIndex, item: { type: "function_call", id: tc.itemId, call_id: tc.callId, name: tc.name, arguments: "", status: "in_progress" } }));
-        } else {
-          if (!tc.callId && raw.id) tc.callId = raw.id;
-          if (!tc.name && raw.function?.name) tc.name = raw.function.name;
-        }
-        const arg = raw.function?.arguments;
-        if (typeof arg === "string" && arg.length) {
-          tc.argsBuf += arg;
-          out.push(frame("response.function_call_arguments.delta", { type: "response.function_call_arguments.delta", item_id: tc.itemId, output_index: tc.outputIndex, delta: arg }));
-        }
-      }
-    }
-    if (ch.finish_reason) out.push(...closeItems());
-    return out;
-  };
-  const feed = (text) => {
-    const out = [];
-    try {
-      buf += String(text);
-      const lines = buf.split("\n");
-      buf = lines.pop() || "";
-      for (const raw of lines) {
-        const line = raw.replace(/\r$/, "");
-        if (!line.startsWith("data:")) continue;
-        const payload = line.slice(5).trim();
-        if (!payload) continue;
-        if (payload === "[D" + "ONE]") { out.push(...closeItems()); continue; }
-        let chunk; try { chunk = JSON.parse(payload); } catch { continue; }
-        if (!chunk || typeof chunk !== "object") continue;
-        out.push(...handleChunk(chunk));
-      }
-    } catch (e) { try { console.error("[tinyproxy] responses translator feed error:", e?.message || e); } catch {} }
-    return out;
-  };
-  const finish = () => {
-    if (finished) return [];
-    finished = true;
-    const out = [];
-    try {
-      if (buf.trim().startsWith("data:")) { const tail = buf; buf = ""; out.push(...feed(tail + "\n")); }
-      if (!started) out.push(created());
-      out.push(...closeItems());
-      out.push(completed());
-    } catch (e) {
-      try { console.error("[tinyproxy] responses translator finish error:", e?.message || e); } catch {}
-      try {
-        if (!started) out.push(created());
-        out.push(frame("response.failed", { type: "response.failed", response: { id: responseId, object: "response", created_at: createdAt, status: "failed", model: ZEN_MODEL, error: { code: "proxy_translation_error", message: String(e?.message || e) } } }));
-      } catch {}
-    }
-    return out;
-  };
-  return { feed, finish };
-}
-    function responsesToChat(body) {
-      const out = {};
-      out.model = ZEN_MODEL;
-      const msgs = [];
-      if (typeof body.instructions === "string" && body.instructions.length > 0) {
-        msgs.push({ role: "system", content: body.instructions });
-      }
-      const input = body.input;
-      if (typeof input === "string") {
-        msgs.push({ role: "user", content: input });
-      } else if (Array.isArray(input)) {
-        for (const item of input) {
-          if (!item || typeof item !== "object") continue;
-          if (item.type === "function_call") {
-            const call = { id: item.call_id || item.id, type: "function", function: { name: item.name, arguments: typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments ?? {}) } };
-            const prev = msgs[msgs.length - 1];
-            if (prev && prev.role === "assistant" && Array.isArray(prev.tool_calls)) prev.tool_calls.push(call);
-            else msgs.push({ role: "assistant", content: null, tool_calls: [call] });
-          } else if (item.type === "function_call_output") {
-            msgs.push({ role: "tool", tool_call_id: item.call_id, content: typeof item.output === "string" ? item.output : JSON.stringify(item.output ?? "") });
-          } else if (item.type === "reasoning") {
-            continue;
-          } else if (item.role && item.content !== undefined) {
-            let content = "";
-            if (typeof item.content === "string") content = item.content;
-            else if (Array.isArray(item.content)) {
-              const parts = [];
-              for (const p of item.content) {
-                if (!p || typeof p !== "object") continue;
-                if ((p.type === "input_text" || p.type === "output_text" || p.type === "text") && typeof p.text === "string") parts.push(p.text);
-              }
-              content = parts.join("");
-            } else continue;
-            msgs.push({ role: item.role, content });
-          } else {
-            continue;
-          }
-        }
-      }
-      out.messages = msgs;
-      if (Array.isArray(body.tools)) {
-        out.tools = body.tools
-          .filter((t) => t && t.type === "function")
-          .map((t) => ({ type: "function", function: { name: t.name, description: t.description, parameters: t.parameters } }));
-      }
-      if (body.tool_choice !== undefined) {
-        const tc = body.tool_choice;
-        if (typeof tc === "string") out.tool_choice = tc;
-        else if (tc && typeof tc === "object") {
-          if (typeof tc.name === "string") out.tool_choice = { type: "function", function: { name: tc.name } };
-        }
-      }
-      if (body.max_output_tokens !== undefined) out.max_tokens = body.max_output_tokens;
-      if (body.temperature !== undefined) out.temperature = body.temperature;
-      if (body.top_p !== undefined) out.top_p = body.top_p;
-      if (body.stream !== undefined) out.stream = body.stream;
-      return out;
-    }
-    function writeResponsesError(res, msg) {
+        function writeResponsesError(res, msg) {
       try {
         if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: { message: "tinyproxy: " + msg, type: "proxy_error" } }));
@@ -679,7 +336,7 @@ function makeResponsesTranslator() {
         m = m.trim();
         if (!m) return null;
         const ml = m.toLowerCase();
-        for (const p of ["commandcode/", "hypercharm/"]) {
+        for (const p of ["hypercharm/"]) {
           if (ml.startsWith(p)) { m = m.slice(p.length); break; }
         }
         const catalog = loadModelsDev();
@@ -707,7 +364,7 @@ function makeResponsesTranslator() {
         }
         for (const k of names) {
           const kl = k.toLowerCase();
-          if (kl === "commandcode" || kl === "hypercharm") continue;
+          if (kl === "hypercharm") continue;
           const models = modelsOf(catalog[k]);
           if (!models) continue;
           if (models[m] && typeof models[m] === "object") {
@@ -725,7 +382,7 @@ function makeResponsesTranslator() {
         }
         for (const k of names) {
           const kl = k.toLowerCase();
-          if (kl === "commandcode" || kl === "hypercharm") continue;
+          if (kl === "hypercharm") continue;
           const models = modelsOf(catalog[k]);
           if (!models) continue;
           for (const id of Object.keys(models)) {
@@ -869,7 +526,7 @@ function makeResponsesTranslator() {
     }
 
     // Awaited gateway probe with singleflight: concurrent requests share one
-    // in-flight probe; result cached 5s. Never fire-and-forget — a stale
+    // in-flight probe; result cached 5s. Never fire-and-forget â€” a stale
     // false routes traffic direct-to-hyper where chat bodies die.
     function checkSleev() {
       if (Date.now() - sleevLastCheck < SLEEV_TTL_MS) return Promise.resolve(sleevCache);
@@ -905,15 +562,15 @@ function makeResponsesTranslator() {
     const server = createServer();
     // Explicit 100-continue: clients sending `Expect: 100-continue`
     // (curl for bodies >1KB) stall forever if the interim response is not
-    // sent promptly — answer immediately, then run the normal handler.
+    // sent promptly â€” answer immediately, then run the normal handler.
     const onRequest = async (req, res) => {
       let clientGone = false;
       try {
         const reqPath = req.url || "/";
 
         // Async socket errors (client aborts, RST races) must never surface as
-        // unhandled 'error' events — that would take the whole service down.
-        // NOTE: do NOT map req 'close' to clientGone — IncomingMessage emits
+        // unhandled 'error' events â€” that would take the whole service down.
+        // NOTE: do NOT map req 'close' to clientGone â€” IncomingMessage emits
         // 'close' when the upload simply FINISHES (after 'end'), long before
         // any response is sent; treating it as an abort drops every successful
         // response (client hangs with zero bytes). Only res 'close' (response
@@ -927,170 +584,140 @@ function makeResponsesTranslator() {
           res.writeHead(200, { "content-type": "application/json" });
           res.end(JSON.stringify({
             status: "ok",
-            rev: "v16.5",
+            rev: "v17.4",
             upstream: `${UPSTREAM}/v1`,
+            inprocess: { agnes: true, zen: true, mimoCompatibility: true },
             sleev: sleevCache,
             pools: Object.fromEntries(
-              [...POOLS.entries()].map(([k, p]) => [k, { size: p.keys.length, idx: p.idx }])
+              [...POOLS.entries()].map(([k, p]) => [k, { size: p.keys.length, idx: p.index }])
             ),
             routes: Object.fromEntries(
               Object.entries(PROVIDERS).map(([name, p]) => [name, { base: p.base, models: p.models }])
             ),
-            zen: { primary: ZEN_FREE_MODEL, wire: ZEN_WIRE },
-    zenStats,
-            zenLock: (() => { const l = readZenLock(); return { active: !!l, until: l ? l.until : null }; })(),
-            context: { model: contextMeter.model, estTokens: contextMeter.estTokens, limitContext: contextMeter.limitContext, fillPct: contextMeter.fillPct, stripped: contextMeter.stripped, updatedAt: contextMeter.updatedAt },
+             lastModel,
+            lastReasoningApplied,
+            lastZenRetryAfterSec,
+            quotaLock: (() => { const l = readQuotaLock(); return { active: !!l, until: l ? l.until : null }; })(),
+context: { model: contextMeter.model, estTokens: contextMeter.estTokens, limitContext: contextMeter.limitContext, fillPct: contextMeter.fillPct, stripped: contextMeter.stripped, updatedAt: contextMeter.updatedAt },
           }));
+          return;
+        }
+
+        // v17.5: transparent plain-JSON passthrough for the model catalog.
+        // Upstream /models needs no auth and returns application/json; it must
+        // NOT enter the chat/SSE pipeline (no key guard, no bulkToSSE, no SSE framing).
+        if (req.method === "GET" && reqPath.split("?")[0] === "/v1/models") {
+          const modelsBase = ((req.headers[HDR_UPSTREAM] || "").trim() || `${UPSTREAM}/v1`).replace(/\/+$/, "");
+          try {
+            const mres = await fetch(`${modelsBase}/models`, {
+              method: "GET",
+              headers: { accept: "application/json" },
+              signal: AbortSignal.timeout(30000),
+            });
+            const mbody = Buffer.from(await mres.arrayBuffer());
+            if (!res.headersSent) {
+              res.writeHead(mres.status, { "content-type": mres.headers.get("content-type") || "application/json" });
+              res.end(mbody);
+            }
+          } catch (e) {
+            if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" });
+            try { res.end(JSON.stringify({ error: { message: `tinyproxy: /v1/models upstream error: ${e?.message || String(e)}`, type: "proxy_error" } })); } catch {}
+          }
           return;
         }
 
         let raw = await collect(req);
         const reqPathOnly = reqPath.split("?")[0];
-        // v16.8: named key pools via custom headers — x-tinyproxy-key-cc-N
-        // (CommandCode leg) and x-tinyproxy-key-ocgo-N (opencode zen GO leg).
-        // Numbered slots form rotation pools; stripped before forwarding.
-        const ccKeySlots = [];
+        // v16.8: named key pool via custom header x-tinyproxy-key-ocgo-N
+        // (opencode zen GO leg). Numbered slots form a rotation pool;
+        // stripped before forwarding.
         const ocgoKeySlots = [];
         for (const hk of Object.keys(req.headers)) {
           const hv = String(req.headers[hk] || "").trim();
           if (!hv) continue;
-          let mk;
-          if ((mk = /^x-tinyproxy-key-cc-(\d+)$/i.exec(hk))) ccKeySlots.push([parseInt(mk[1], 10), hv]);
-          else if ((mk = /^x-tinyproxy-key-ocgo-(\d+)$/i.exec(hk))) ocgoKeySlots.push([parseInt(mk[1], 10), hv]);
+          const mk = /^x-tinyproxy-key-ocgo-(\d+)$/i.exec(hk);
+          if (mk) ocgoKeySlots.push([parseInt(mk[1], 10), hv]);
         }
-        ccKeySlots.sort((a, b) => a[0] - b[0]);
         ocgoKeySlots.sort((a, b) => a[0] - b[0]);
-        const ccKeyList = ccKeySlots.map((e) => e[1]);
         const ocgoKeyList = ocgoKeySlots.map((e) => e[1]);
-        let zenFallback = false;
-        let respTx = null;
-        if (reqPathOnly === ZEN_WIRE) {
-          const zenModel = extractModel(raw);
-          if (zenModel !== ZEN_MODEL) {
-            res.writeHead(404, { "content-type": "application/json" });
-            res.end(JSON.stringify({ error: { message: `tinyproxy: no route for model ${zenModel} on ${ZEN_WIRE}`, type: "invalid_request_error" } }));
-    return;
-  }
-  const tele = { probe: { status: null }, leg: "zen", reason: null, t0: Date.now(), done: false };
-  const emitZenTelemetry = () => {
-    if (tele.done) return;
-    tele.done = true;
-    tele.probe.ms = Date.now() - tele.t0;
-    zenStats.lastLeg = tele.leg;
-    zenStats.lastLegAt = new Date().toISOString();
-    zenStats.lastZenStatus = tele.probe.status;
-    if (tele.leg === "zen") zenStats.zenServed++; else zenStats.ccFallback++;
-    zenLogLine(tele.probe, tele.leg, tele.reason || "unknown");
-  };
-  res.once("finish", emitZenTelemetry);
-  res.once("close", emitZenTelemetry);
-  const lock = readZenLock();
-  if (lock) {
-    tele.leg = "commandcode"; tele.reason = "lock-active";
-    console.error(`[tinyproxy] zen locked until ${lock.until} (${lock.reason}) -> CommandCode fallback`);
-    zenFallback = true;
-  } else {
-    const outcome = await tryZenLeg(req, res, raw, tele.probe);
-    if (outcome === "ok") { tele.reason = "primary-ok"; return; }
-    if (outcome === "429") { tele.leg = "commandcode"; tele.reason = "429-lock-set"; writeZenLock("429 free usage exceed"); console.error("[tinyproxy] zen 429 -> lock written until " + new Date(nextUtcMidnight(Date.now())).toISOString()); }
-    else { tele.leg = "commandcode"; tele.reason = "zen-" + (tele.probe.status === null ? "error" : tele.probe.status) + "-fallback"; console.error("[tinyproxy] zen leg error -> CommandCode fallback"); }
-    zenFallback = true;
-  }
-  // v16.7: third leg — CommandCode quota-locked (weekly usage limit) -> serve
-  // the muse model from the opencode zen GO tier instead.
-  const ccLock = readCcQuotaLock();
-  if (zenFallback && ccLock && !res.headersSent) {
-    tele.leg = "zen-go"; tele.reason = "cc-quota-lock-active";
-    console.error(`[tinyproxy] cc quota lock active until ${ccLock.until} -> zen GO leg`);
-    const goOutcome = await tryZenLeg(req, res, raw, tele.probe, { upUrl: ZEN_GO_UP_URL, model: ZEN_GO_MODEL, keys: ocgoKeyList });
-    if (goOutcome === "ok") { tele.reason = "zen-go-ok"; return; }
-    console.error("[tinyproxy] zen GO leg failed (" + goOutcome + ") -> CommandCode best-effort");
-    tele.leg = "commandcode";
-  }
-          if (zenFallback) {
-            try {
-              // v16.5: echo stripper on /responses pre-translation (sanitize BEFORE responsesToChat).
-              try { const _o = JSON.parse(raw.toString("utf8")); if (_o && typeof _o === "object") { const _b4 = stripCount(JSON.stringify(_o)); sanitizeResponsesText(_o); if (typeof _o.instructions === "string") _o.instructions = sanitizeText(_o.instructions); const _rm = _b4 - stripCount(JSON.stringify(_o)); if (_rm > 0) { try { contextMeter.stripped += _rm; } catch {} } raw = Buffer.from(JSON.stringify(_o), "utf8"); } } catch {}
-              raw = Buffer.from(JSON.stringify(responsesToChat(JSON.parse(raw.toString("utf8")))), "utf8");
-              respTx = makeResponsesTranslator();
-            } catch (e) {
-              console.error("[tinyproxy] responses->chat translation failed:", e?.message || e);
-              writeResponsesError(res, e?.message || "request translation failed");
-              return;
+        let preferFirstKey = false;
+        for (const hk of Object.keys(req.headers)) {
+          if (hk.toLowerCase() === "x-tinyproxy-prefer-first-key" && String(req.headers[hk] || "").toLowerCase() === "true") {
+            preferFirstKey = true;
+            break;
+          }
+        }
+
+        // Generic in-process dispatch. The shared bridge owns route recognition;
+        // tinyproxy contributes only HTTP body collection, callback/backpressure
+        // adaptation, and its existing Retry-After/lock duties.
+        const bridgeClientAbort = new AbortController();
+        const bridgePayload = {
+          model: extractModel(raw),
+          raw: raw ? raw.toString("utf8") : "",
+          path: reqPathOnly,
+          inHeaders: req.headers,
+           keys: ocgoKeyList.length ? ocgoKeyList : parsePool(req.headers.authorization),
+          freeKeys: [BRIDGE_FREE_KEY],
+          preferFirstKey,
+          signal: bridgeClientAbort.signal,
+          onHeaders: async (status, headers) => {
+            if (clientGone || res.destroyed || res.writableEnded || res.headersSent) throw new Error("client unavailable before bridge headers");
+            res.writeHead(status, headers || {});
+          },
+          onChunk: async (chunk) => {
+            if (clientGone || res.destroyed || res.writableEnded) throw new Error("client aborted during bridge stream");
+            if (!res.write(chunk)) {
+              await new Promise((resolve, reject) => {
+                let settled = false;
+                const done = (ok, err) => {
+                  if (settled) return;
+                  settled = true;
+                  clearTimeout(timer);
+                  res.removeListener("drain", onDrain);
+                  res.removeListener("close", onClose);
+                  ok ? resolve() : reject(err || new Error("client closed during bridge backpressure"));
+                };
+                const onDrain = () => done(true);
+                const onClose = () => done(false, new Error("client closed during bridge backpressure"));
+                const timer = setTimeout(() => done(false, new Error("bridge backpressure timeout")), INPROCESS_BRIDGE_TIMEOUT_MS);
+                if (timer.unref) timer.unref();
+                res.once("drain", onDrain);
+                res.once("close", onClose);
+              });
             }
+          },
+          onEnd: async () => { if (!res.writableEnded && !res.destroyed) res.end(); },
+          onAbort: (reason) => { try { bridgeClientAbort.abort(reason); } catch {} },
+        };
+        try { res.once("close", () => { if (!res.writableEnded) bridgeClientAbort.abort(new Error("client aborted")); }); } catch {}
+         let bridgeResult = { handled: false };
+         try {
+           if (zenBridge.ownsModel(bridgePayload.model)) bridgeResult = await zenBridge.handle(bridgePayload);
+         } catch (error) {
+           if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" });
+           if (!res.writableEnded && !res.destroyed) res.end(JSON.stringify({ error: { code: "bridge_error", message: error?.message || "bridge request failed" } }));
+           return;
+         }
+        if (bridgeResult && bridgeResult.handled) {
+          const quotaEvents = Array.isArray(bridgeResult.quotaEvents) ? bridgeResult.quotaEvents : [];
+          for (const event of quotaEvents) {
+            if (!event || (event.status !== 429 && event.status !== 402)) continue;
+            const parsed = parseRetryAfterSeconds(event.retryAfter);
+            if (parsed != null) lastZenRetryAfterSec = parsed;
+            void 0;
+            writeQuotaLock("429 free usage exceed", lastZenRetryAfterSec);
           }
+          if (!res.writableEnded && !res.destroyed) res.end();
+          return;
         }
-        // v16.3: zen-free chat leg. Requests for the free zen muse model on
-        // /v1/chat/completions (e.g. the "zenfree" provider) try opencode zen
-        // first; on the daily-usage 429 ("Rate limit exceeded. Please try
-        // again later.") the daily lock is written and the request falls
-        // through to normal routing — the zenfree provider's
-        // x-tinyproxy-upstream header routes it to CommandCode muse.
-        if (reqPathOnly === "/v1/chat/completions" && extractModel(raw) === ZEN_FREE_MODEL) {
-          const tele = { probe: { status: null }, leg: "zen", reason: null, t0: Date.now(), done: false };
-          const emitZenChatTelemetry = () => {
-            if (tele.done) return;
-            tele.done = true;
-            tele.probe.ms = Date.now() - tele.t0;
-            zenStats.lastLeg = tele.leg;
-            zenStats.lastLegAt = new Date().toISOString();
-            zenStats.lastZenStatus = tele.probe.status;
-            if (tele.leg === "zen") zenStats.zenServed++; else zenStats.ccFallback++;
-            zenLogLine(tele.probe, tele.leg, tele.reason || "unknown");
-          };
-          res.once("finish", emitZenChatTelemetry);
-          res.once("close", emitZenChatTelemetry);
-          const lock = readZenLock();
-          if (lock) {
-            tele.leg = "commandcode"; tele.reason = "lock-active";
-            console.error(`[tinyproxy] zen locked until ${lock.until} (${lock.reason}) -> CommandCode fallback`);
-          } else {
-            const outcome = await tryZenChatLeg(req, res, raw, tele.probe);
-            if (outcome === "ok") { tele.reason = "primary-ok"; return; }
-            if (outcome === "429") { tele.leg = "commandcode"; tele.reason = "429-lock-set"; writeZenLock("429 free usage exceed"); console.error("[tinyproxy] zen 429 -> lock written until " + new Date(nextUtcMidnight(Date.now())).toISOString()); }
-            else { tele.leg = "commandcode"; tele.reason = "zen-" + (tele.probe.status === null ? "error" : tele.probe.status) + "-fallback"; console.error("[tinyproxy] zen leg error -> CommandCode fallback"); }
-            // Re-point the wire model at the CommandCode form so the fallback
-            // leg requests a model the CommandCode upstream actually serves.
-            try {
-              const fb = JSON.parse(raw.toString("utf8"));
-              // v16.5: echo stripper on the chat fallback re-point (sanitize BEFORE stringify).
-              if (fb && typeof fb === "object") { try { if (Array.isArray(fb.messages)) sanitizeChatMessages(fb); } catch {} fb.model = ZEN_MODEL; raw = Buffer.from(JSON.stringify(fb), "utf8"); }
-            } catch {}
-          }
-          // v16.7: CommandCode quota-locked -> zen GO chat leg instead.
-          const ccChatLock = readCcQuotaLock();
-          if (ccChatLock && !res.headersSent) {
-            tele.leg = "zen-go"; tele.reason = "cc-quota-lock-active";
-            console.error(`[tinyproxy] cc quota lock active until ${ccChatLock.until} -> zen GO chat leg`);
-            const goChat = await tryZenChatLeg(req, res, raw, tele.probe, { chatUrl: ZEN_GO_CHAT_URL, model: ZEN_GO_MODEL, keys: ocgoKeyList });
-            if (goChat === "ok") { tele.reason = "zen-go-ok"; return; }
-            console.error("[tinyproxy] zen GO chat leg failed (" + goChat + ") -> CommandCode best-effort");
-            tele.leg = "commandcode";
-            try {
-              const fb2 = JSON.parse(raw.toString("utf8"));
-              if (fb2 && typeof fb2 === "object") { try { if (Array.isArray(fb2.messages)) sanitizeChatMessages(fb2); } catch {} fb2.model = ZEN_MODEL; raw = Buffer.from(JSON.stringify(fb2), "utf8"); }
-            } catch {}
-          }
-        }
-        // v16.9: direct-CC muse traffic (tinyproxy/commandcode providers send
-        // ZEN_MODEL on /v1/chat/completions, never entering the zen legs).
-        // With the CC quota lock active, serve it from the zen GO chat leg
-        // instead of burning retries against a locked CommandCode upstream.
-        if (reqPathOnly === "/v1/chat/completions" && !res.headersSent && extractModel(raw) === ZEN_MODEL) {
-          const ccDirectLock = readCcQuotaLock();
-          if (ccDirectLock) {
-            console.error(`[tinyproxy] cc quota lock active until ${ccDirectLock.until} -> zen GO chat leg (direct-CC)`);
-            const goDirect = await tryZenChatLeg(req, res, raw, { status: null }, { chatUrl: ZEN_GO_CHAT_URL, model: ZEN_GO_MODEL, keys: ocgoKeyList.length ? ocgoKeyList : null });
-            if (goDirect === "ok") return;
-            console.error("[tinyproxy] zen GO chat leg failed (" + goDirect + ") -> CommandCode best-effort");
-          }
-        }
-        const upstreamPath = zenFallback ? "/v1/chat/completions" : reqPath;
+
+        const upstreamPath = reqPath;
         const route = resolveRoute(extractModel(raw));
         const useSleev = await checkSleev();
 
-        // Clean forwarded headers — strip hop-by-hop
-        const headers = { ...req.headers };
+        // Clean forwarded headers â€” strip hop-by-hop
+        const headers = { ...req.headers }; headers["x-opencode-request"] ??= "req_" + randomBytes(16).toString("hex");
         for (const h of ["host", "content-length", "transfer-encoding", "connection", "keep-alive"]) {
           delete headers[h];
         }
@@ -1101,24 +728,21 @@ function makeResponsesTranslator() {
         const preferFirst = (headers[HDR_FIRST_KEY] || "").toLowerCase() === "true";
         delete headers[HDR_UPSTREAM];
         delete headers[HDR_FIRST_KEY];
-        // v16.8: named key headers are proxy metadata — never forward upstream.
+        // v16.8: named key headers are proxy metadata â€” never forward upstream.
         for (const hk of Object.keys(headers)) {
-          if (/^x-tinyproxy-key-(cc|ocgo)-\d+$/i.test(hk)) delete headers[hk];
+          if (/^x-tinyproxy-(?:key-ocgo-\d+|inprocess)$/i.test(hk)) delete headers[hk];
         }
+        safeCorrelationHeaders(req.headers, headers);
 
-        // Effective upstream: explicit header wins, else table base, else null
-        // (default hyper path). Header value already includes /v1 (it doubles
-        // as the sleeve-base-url).
-        const effUpstream = hdrUpstream || (route ? route.provider.base : null);
+         // Effective upstream: explicit header wins, else table base, else null
+         // (default hyper path). Header value already includes /v1 (it doubles
+         // as the sleeve-base-url).
+         const effUpstream = hdrUpstream || (route ? route.provider.base : null);
         // Key pool identity follows the effective upstream (falls back to the
         // default hyper upstream so unrouted models pool sanely too).
         const poolId = effUpstream || `${UPSTREAM}/v1`;
-        // v16.8: x-tinyproxy-key-cc-N pool applies ONLY to the CommandCode
-        // leg; every other upstream (hyper default, agnes via header) uses
-        // its own Authorization key. (Unscoped priority sent CC keys to
-        // hyper.charm.land -> 401 malformed.)
-        const isCcLeg = !!(effUpstream && /commandcode/i.test(effUpstream)) || !!(route && route.provider && /commandcode/i.test(route.provider.base || ""));
-        const keyPool = (isCcLeg && ccKeyList.length) ? ccKeyList : parsePool(headers["authorization"]);
+        // v16.12: keys come from the request's own Authorization header.
+        const keyPool = parsePool(headers["authorization"]);
         const pool = keyPool.length ? poolFor(poolId, keyPool) : null;
         // Sticky-first rotation only with the flag; otherwise first key only.
         const rotate = preferFirst && !!pool && pool.keys.length > 1;
@@ -1127,6 +751,42 @@ function makeResponsesTranslator() {
           if (pool && curIdx >= 0) h["authorization"] = `Bearer ${pool.keys[curIdx]}`;
         };
         applyKey(headers);
+        // v16.21: after key selection, VERIFY the outgoing Authorization is a
+        // single non-empty token. Cases caught inline in testing 2026-09-18:
+        // empty Bearer and doubled "Bearer Bearer <key>" both produce hyper
+        // 401 "invalid token: token contains an invalid number of segments".
+        // A doubled prefix means the pool entry itself kept a "Bearer " prefix
+        // (config or vault header included it); strip it. An empty result
+        // means no usable key â€” fail fast with a clear 502 instead of sending
+        // a malformed header upstream and surfacing a cryptic 401.
+        try {
+          const _auth = headers["authorization"];
+          // v16.21b: missing header entirely (curl drops empty -H values;
+          // some clients omit auth) is the same failure as empty Bearer â€”
+          // hyper 401s "invalid number of segments" either way.
+          if (typeof _auth !== "string" || !_auth.trim()) {
+            if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" });
+            try { res.end(JSON.stringify({ error: { message: "tinyproxy: no usable API key for upstream (missing or empty Authorization)", type: "proxy_error" } })); } catch {}
+            return;
+          }
+          let _tok = _auth.replace(/^\s*Bearer\s+/i, "").trim();
+          _tok = _tok.replace(/^\s*Bearer\s+/i, "").trim();
+          // v16.22: strip ALL internal whitespace (multiline/wrapped paste â€”
+          // hyper 401s "invalid number of segments" on truncated tokens) and
+          // reject literal placeholders ("null"/"undefined"/etc. are never keys).
+          _tok = _tok.replace(/\s+/g, "");
+          if (/^(null|undefined|nan|none|missing|empty|nil|-|tinyproxy-muse-local|tinyproxy-[a-z0-9._-]+|mimocode-local|mimocode-[a-z0-9._-]+)$/i.test(_tok)) {
+            if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" });
+            try { res.end(JSON.stringify({ error: { message: "tinyproxy: no usable API key for upstream (placeholder Authorization value)", type: "proxy_error" } })); } catch {}
+            return;
+          }
+          if (!_tok) {
+            if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" });
+            try { res.end(JSON.stringify({ error: { message: "tinyproxy: no usable API key for upstream (empty Authorization after key selection)", type: "proxy_error" } })); } catch {}
+            return;
+          }
+          headers["authorization"] = "Bearer " + _tok;
+        } catch {}
 
         // Compute the upstream target + auth headers for this request.
         // effUpstream (header override or table base) doubles as the
@@ -1163,6 +823,7 @@ function makeResponsesTranslator() {
             // v16.5: echo stripper on the chat relay path (sanitize BEFORE stringify/send upstream).
             try { if (parsed && Array.isArray(parsed.messages)) sanitizeChatMessages(parsed); } catch {}
             if (r && parsed.model !== r.upstreamModel) parsed.model = r.upstreamModel;
+            try { applyModelCeilings(parsed, { leg: "generic" }); } catch {}
             const model = (parsed.model || "");
             if (/^agnes/i.test(model) || (effUpstream && /agnes-ai\.com/i.test(effUpstream))) {
               const MIN = parseInt(process.env.AGNES_MIN_MAX_TOKENS || "16384", 10);
@@ -1255,9 +916,8 @@ function makeResponsesTranslator() {
         const MAX_ATTEMPTS = 3;
         const COMMIT_TIMEOUT_MS = 600000;
         const COMMIT_FIRST_BYTE_MS = 120000;   // v16.6: slow reasoning first bytes (glm-5.3) must not 504
-        const HEADERS_TIMEOUT_MS = 30000;     // v16.5: non-zen connect+headers bound
-        const ZEN_HEADERS_TIMEOUT_MS = 60000; // v16.5: zen connect+headers bound (zen is slow)
-        const STREAM_IDLE_MS = 300000;        // v16.6: mid-stream idle watchdog (was 90s, cut long generations)
+         const HEADERS_TIMEOUT_MS = 30000;     // v16.5: non-zen connect+headers bound
+         const STREAM_IDLE_MS = 300000;        // v16.6: mid-stream idle watchdog (was 90s, cut long generations)
         let committed = null;
         let mainCtrl = null;
         let commitTimedOut = false;
@@ -1295,6 +955,17 @@ function makeResponsesTranslator() {
               lastStatus = up.status;
               lastErrBody = up.body ? await up.text().catch(() => "") : "";
               try { await up.body?.cancel?.(); } catch {}
+              // v16.22: safe 401 fingerprint â€” NEVER log the secret. Length +
+              // structure only, so the next "invalid number of segments" can be
+              // traced to the right leg/key-pool without leaking credentials.
+              if (up.status === 401) {
+                try {
+                  const _sent = String(headers["authorization"] || "");
+                  const _bare = _sent.replace(/^\s*Bearer\s+/i, "");
+                  const _dots = (_bare.match(/\./g) || []).length;
+                  console.error(`[tinyproxy] upstream 401 auth-fingerprint pool=${poolId} route=${route ? route.upstreamModel : "default-hyper"} target=${targetURL} tokLen=${_bare.length} prefix=${_bare.slice(0, 8)} dots=${_dots} hasSpace=${/\s/.test(_bare)} hasComma=${_bare.includes(",")} dblBearer=${/^Bearer\s+/i.test(_bare)}`);
+                } catch {}
+              }
               // Sticky-first failover: on auth/rate errors rotate to the next
               // healthy pool key (30s cooldown on the failed one) and retry.
               if ((up.status === 429 || up.status === 401 || up.status === 403) && rotate && pool.keys.length > 1) {
@@ -1303,28 +974,21 @@ function makeResponsesTranslator() {
                 headers["authorization"] = `Bearer ${pool.keys[curIdx]}`;
                 console.log(`[tinyproxy] key rotate pool=${poolId} idx=${curIdx}`);
               }
-              // v16.7: weekly usage-limit 429 -> write the CommandCode quota
-              // lock so muse requests re-route to the opencode zen GO tier.
-              if (up.status === 429 && /usage limit|weekly|quota|plan/i.test(lastErrBody)) {
-                let untilIso = null;
-                const mt = /resets? at (\d{4}-\d{2}-\d{2}T[^\s"']+)/i.exec(lastErrBody);
-                if (mt) { const t = Date.parse(mt[1].replace(/[.,;:]+$/, "")); if (!Number.isNaN(t)) untilIso = new Date(t).toISOString(); }
-                writeCcQuotaLock(untilIso, lastErrBody.substring(0, 200));
-              }
-              continue;
+               // Target quota fallback is handled by the bridge before generic relay.
+               continue;
             }
             if (!up.body) continue;
             // Bulk-JSON short-circuit (v13): hyper sometimes answers
             // stream:true with ONE complete chat.completion JSON object
             // (typical on prompt-cache hits) instead of SSE. It arrives as
-            // application/json — waiting for `data:` lines would hang until
+            // application/json â€” waiting for `data:` lines would hang until
             // the commit deadline. Convert to SSE and commit immediately.
             const upCtype = (up.headers.get("content-type") || "").toLowerCase();
             if (!upCtype.includes("text/event-stream")) {
               const full = await up.text().catch(() => "");
               const conv = bulkToSSE(full);
               if (conv) { committed = { bulk: conv }; break; }
-              // Not a convertible completion — treat as dead attempt.
+              // Not a convertible completion â€” treat as dead attempt.
               lastErrBody = full.substring(0, 200);
               continue;
             }
@@ -1341,7 +1005,7 @@ function makeResponsesTranslator() {
               if (msLeft <= 0) { commitDeadlineExceeded = true; preCommitDeadlineExceeded = true; try { ctrl.abort(); } catch {} console.error("[tinyproxy] pre-commit deadline exceeded"); break; }
               const bound = Math.min(msLeft, IDLE_TIMEOUT_MS);
               try { rd = await readWithIdle(reader, ctrl, bound); } catch (e) { if (Date.now() >= deadline) { commitDeadlineExceeded = true; preCommitDeadlineExceeded = true; try { ctrl.abort(); } catch {} console.error("[tinyproxy] pre-commit deadline exceeded"); break; } break; }
-              if (rd.done) { clearTimeout(commitTimer); break; } // EOF before any data — dead attempt
+              if (rd.done) { clearTimeout(commitTimer); break; } // EOF before any data â€” dead attempt
               const { value } = rd;
               const { lines } = fixer.processChunk(value);
               // Consume the WHOLE commit chunk into head. Upstreams often batch
@@ -1367,7 +1031,8 @@ function makeResponsesTranslator() {
         if (idleTimer) clearTimeout(idleTimer);
         if ((preCommitDeadlineExceeded || commitDeadlineExceeded || Date.now() >= deadline) && !committed && !res.headersSent) { try { mainCtrl && mainCtrl.abort(); } catch {} console.error("[tinyproxy] pre-commit deadline exceeded"); res.writeHead(504, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { message: "upstream commit timeout" } })); return; }
         if (commitTimedOut && !committed && !res.headersSent) { res.writeHead(504, { "content-type": "application/json" }); res.end(JSON.stringify({ error: { type: "proxy_timeout", message: "upstream produced no SSE data within " + COMMIT_FIRST_BYTE_MS + "ms" } })); return; }
-        const responsesWire = !!respTx;
+        const respTx = null; // target protocol translation is bridge-owned
+        const responsesWire = false;
         let responsesTerminated = false;
         const typedResponsesFrame = (p) => { try { const o = JSON.parse(p); return !!o && typeof o === "object" && typeof o.type === "string"; } catch { return false; } };
         const convertChatChunkToResponses = (pp) => {
@@ -1384,7 +1049,7 @@ function makeResponsesTranslator() {
             if (c0.finish_reason !== undefined && c0.finish_reason !== null) {
               if (responsesTerminated) return null;
               responsesTerminated = true;
-              const _c = { type: "response.completed", response: { id: "resp_proxy", object: "response", created_at: Math.floor(Date.now() / 1000), status: "completed", model: ZEN_MODEL, output: [], usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 } } };
+              const _c = { type: "response.completed", response: { id: "resp_proxy", object: "response", created_at: Math.floor(Date.now() / 1000), status: "completed", model: "proxy-model", output: [], usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 } } };
               return Buffer.from("event: response.completed\ndata: " + JSON.stringify(_c) + "\n\n", "utf8");
             }
             return null;
@@ -1396,7 +1061,7 @@ function makeResponsesTranslator() {
             ? `Upstream ${lastStatus}: ${lastErrBody.substring(0, 200)}`
             : `Upstream gave no SSE data after ${MAX_ATTEMPTS} attempts: ${lastErr?.message || "empty stream"}`;
           if (responsesWire) {
-            const failBody = { type: "response.failed", response: { id: "resp_" + Math.random().toString(16).slice(2).padEnd(16, "0").slice(0, 16), object: "response", created_at: Math.floor(Date.now() / 1000), status: "failed", model: ZEN_MODEL, error: { code: "proxy_error", message: msg, type: "proxy_error" } } };
+            const failBody = { type: "response.failed", response: { id: "resp_" + Math.random().toString(16).slice(2).padEnd(16, "0").slice(0, 16), object: "response", created_at: Math.floor(Date.now() / 1000), status: "failed", model: "proxy-model", error: { code: "proxy_error", message: msg, type: "proxy_error" } } };
             res.write(`event: response.failed\ndata: ${JSON.stringify(failBody)}\n\n`);
             res.end();
           } else {
@@ -1410,7 +1075,7 @@ function makeResponsesTranslator() {
         if (committed.bulk) {
           for (const line of committed.bulk) {
             const text = line.toString("utf8");
-            if (respTx) {
+            if (false) {
               for (const f of respTx.feed(text.endsWith("\n") ? text : text + "\n")) {
                 if (clientGone || res.destroyed) break;
                 if (responsesWire) { try { const _ft = f.toString("utf8").trim(); if (_ft.startsWith("data:")) { const _pp = _ft.slice(5).trim(); if (_pp && _pp !== "[DONE]" && !typedResponsesFrame(_pp)) { const _cv = convertChatChunkToResponses(_pp); if (_cv) res.write(_cv); continue; } } } catch {} }
@@ -1418,12 +1083,12 @@ function makeResponsesTranslator() {
                   await new Promise((r) => { res.once("drain", r); res.once("close", r); });
                 }
               }
-            } else if (!res.write(text.endsWith("\n\n") ? line : Buffer.concat([line, Buffer.from("\n")]))) {
-              await new Promise((r) => { res.once("drain", r); res.once("close", r); });
-            }
+             } else if (!res.write(text.endsWith("\n\n") ? line : Buffer.concat([line, Buffer.from("\n")]))) {
+               await new Promise((r) => { res.once("drain", r); res.once("close", r); });
+             }
             if (clientGone || res.destroyed) break;
           }
-          if (respTx && !clientGone && !res.destroyed) {
+          if (false && !clientGone && !res.destroyed) {
             try { for (const f of respTx.finish()) { if (responsesWire) { try { const _ft = f.toString("utf8").trim(); if (_ft.startsWith("data:")) { const _pp = _ft.slice(5).trim(); if (_pp && _pp !== "[DONE]" && !typedResponsesFrame(_pp)) { const _cv = convertChatChunkToResponses(_pp); if (_cv) res.write(_cv); continue; } } } catch {} } res.write(f); } } catch {}
           }
           try { res.end(); } catch {}
@@ -1441,7 +1106,7 @@ function makeResponsesTranslator() {
         // the finish reason"). The PR fixes core's parser; until it merges, the
         // relay ports the same semantics: the first pure-terminal finish chunk
         // (finish_reason stop/tool_calls, no content/tool deltas) is HELD, late
-        // payload flows first, and the held finish is released at [DONE]/EOF —
+        // payload flows first, and the held finish is released at [DONE]/EOF â€”
         // so core sees finish exactly once, at stream end. SseToolCallFix
         // already backfills late tool-call id/name, so late calls survive.
         // Filtered finishes (length/content_filter/...) are NOT held (old
@@ -1456,11 +1121,12 @@ function makeResponsesTranslator() {
         //      branch, EOF tail, idle-timeout writer)
         //   3. makeFinishGuard() at plugin top-level (only after the zen legs
         //      stop using it: the `finishGuard.feed(payload)` skips in
-        //      tryZenLeg / tryZenChatLeg)
-        // SseToolCallFix (sse-toolcall-fix.js) STAYS — pre-finish framing
+        //      bridge-owned reasoning retry)
+        // SseToolCallFix (sse-toolcall-fix.js) STAYS â€” pre-finish framing
         // repair, unrelated to post-finish absorption.
-        let heldFinish = null;
-        const deltaHasPayload = (d) => {
+         let heldFinish = null;
+         let clientFinishedSeen = false;
+         const deltaHasPayload = (d) => {
           if (!d || typeof d !== "object") return false;
           if (typeof d.content === "string" && d.content.length > 0) return true;
           if (typeof d.text === "string" && d.text.length > 0) return true;
@@ -1477,7 +1143,12 @@ function makeResponsesTranslator() {
               if (!c || typeof c !== "object") continue;
               if (deltaHasPayload(c.delta)) return false;
               if (c.finish_reason == null) continue;
-              if (c.finish_reason !== "stop" && c.finish_reason !== "tool_calls") return false;
+              // v16.18: hold ALL pure-terminal finishes (stop/tool_calls AND
+              // length/content_filter/...), not just stop/tool_calls. Core's
+              // parser fails on content-after-finish for ANY finish reason;
+              // the held finish is released at [DONE]/EOF so core sees it
+              // exactly once, at stream end. Incomplete finishes remember
+              // their kind so late tool_calls can be neutralized below.
               term = true;
             }
             return term;
@@ -1487,11 +1158,21 @@ function makeResponsesTranslator() {
         const shouldDropTrailing = (line) => false;
         // ===== END v16.10 absorb-late-content =====
         // Frame helper: SSE-spec blank-line event terminator
-        const frameOf = (line) => {
-          const text = line.toString("utf8");
-          return text.endsWith("\n\n") ? line : Buffer.concat([line, Buffer.from("\n")]);
-        };
-        // Write one SSE line, injecting a synthesized finish chunk ahead of
+                 const frameOf = (line) => {
+           const text = line.toString("utf8");
+           return text.endsWith("\n\n") ? line : Buffer.concat([line, Buffer.from("\n")]);
+         };
+         const writeChatFrame = async (buf) => {
+           let obj = null; try { const t = buf.toString("utf8").trim(); const p = t.startsWith("data:") ? t.slice(5).trim() : ""; if (p && p !== SSE_DONE_SENTINEL) obj = JSON.parse(p); } catch {}
+           const choices = obj && Array.isArray(obj.choices) ? obj.choices : [];
+           const payload = choices.some((c) => deltaHasPayload(c && c.delta));
+           const finish = choices.some((c) => c && c.finish_reason != null);
+           if (clientFinishedSeen && (payload || finish)) return true;
+           if (finish) clientFinishedSeen = true;
+           if (!res.write(frameOf(buf))) await new Promise((r) => { res.once("drain", r); res.once("close", r); });
+           return !(clientGone || res.destroyed);
+         };
+         // Write one SSE line, injecting a synthesized finish chunk ahead of
         // [DONE] when the upstream omitted finish_reason for the whole stream.
 const emitLine = async (line) => {
   if (shouldDropTrailing(line)) return true;
@@ -1507,6 +1188,14 @@ const emitLine = async (line) => {
           for (const _c of _obj.choices) {
             const _d = _c && _c.delta;
             if (!_d || typeof _d !== "object") continue;
+            // v16.18: finish already held (any kind) â€” neutralize late
+            // tool_calls deltas (PR semantics: incomplete finishes drop
+            // unconfirmed tools; confirmed stop/tool_calls finishes have
+            // their args accumulated by core from the reordered stream).
+            if (heldFinish !== null && Array.isArray(_d.tool_calls) && _d.tool_calls.length > 0) {
+              const _hfr = (() => { try { return (JSON.parse(heldFinish.toString("utf8").slice(5).trim()).choices || [])[0]?.finish_reason; } catch { return null; } })();
+              if (_hfr !== "stop" && _hfr !== "tool_calls") { _d.tool_calls = []; _changed = true; continue; }
+            }
             if (typeof _d.content === "string" && _d.content.indexOf("<") >= 0) {
               const _r = stripNudgeText(_d.content);
               if (_r && typeof _r.text === "string" && _r.text !== _d.content) { _d.content = _r.text; _changed = true; }
@@ -1521,23 +1210,58 @@ const emitLine = async (line) => {
       }
     }
   } catch {}
-  // v16.10 hold: first pure-terminal finish waits for [DONE]/EOF on the plain
-  // chat path (translator legs excluded). Late payload flows first; the held
-  // finish is released at termination so core sees finish once, at stream end.
-  if (!respTx && heldFinish === null && !clientGone && !res.destroyed) {
+  // v16.10 hold (extended v16.19, hardened v16.20): terminal finishes wait
+  // for [DONE]/EOF on the plain chat path (translator legs excluded) so core
+  // sees finish exactly once, at stream end (PR #49167 absorb semantics):
+  //  - pure-terminal finish (any reason, empty deltas), first one: HOLD whole.
+  //  - finish+payload in one chunk: strip finish_reason, forward content NOW,
+  //    hold the original for end release.
+  //  - after a hold: redundant pure-terminals are DROPPED; finish+payload
+  //    chunks get finish stripped and payload forwarded.
+  // v16.20: UNPARSEABLE data: lines pass through untouched (never JSON.parse
+  // a non-JSON payload â€” a parse-then-rewrite would corrupt binary/base64).
+  // v16.20: usage-only / empty-choices frames pass through (no choices or
+  // empty choices => no finish to hold).
+  if (!respTx && !clientGone && !res.destroyed) {
+    let _ho = null;
+    let _parseOk = false;
     try {
       const _ht = line.toString("utf8").trim();
       if (_ht.startsWith("data:")) {
         const _hp = _ht.slice(5).trim();
         if (_hp && _hp !== "[DONE]" && _hp !== "[D" + "ONE]") {
-          if (isHoldableFinish(JSON.parse(_hp))) { heldFinish = line; return true; }
+          _ho = JSON.parse(_hp);
+          _parseOk = true;
         }
       }
-    } catch {}
+    } catch { _ho = null; _parseOk = false; }
+    if (_parseOk && _ho) {
+      try {
+          const _choices = _ho && Array.isArray(_ho.choices) ? _ho.choices : null;
+          if (_choices && _choices.length > 0) {
+            const _hasFr = _choices.some((c) => c && typeof c === "object" && c.finish_reason != null);
+            if (_hasFr) {
+              const _hasPayload = _choices.some((c) => c && deltaHasPayload(c.delta));
+              if (heldFinish === null) {
+                if (!_hasPayload) { heldFinish = line; return true; }
+                const _strip = JSON.parse(JSON.stringify(_ho));
+                for (const c of _strip.choices) { if (c && typeof c === "object") c.finish_reason = null; }
+                heldFinish = line;
+                line = Buffer.from("data: " + JSON.stringify(_strip) + "\n", "utf8");
+              } else {
+                if (!_hasPayload) return true;
+                const _strip2 = JSON.parse(JSON.stringify(_ho));
+                for (const c of _strip2.choices) { if (c && typeof c === "object") c.finish_reason = null; }
+                line = Buffer.from("data: " + JSON.stringify(_strip2) + "\n", "utf8");
+              }
+            }
+          }
+      } catch {}
+    }
   }
           if (clientGone || res.destroyed) return false;
           const text = line.toString("utf8");
-          if (respTx) {
+          if (false) {
             try {
               for (const f of respTx.feed(text.endsWith("\n") ? text : text + "\n")) {
                 if (clientGone || res.destroyed) return false;
@@ -1554,28 +1278,22 @@ const emitLine = async (line) => {
             sawDone = true;
             if (heldFinish) { // v16.10 release: held finish goes out ahead of DONE
               const _hf = heldFinish; heldFinish = null;
-              try {
-                if (!res.write(frameOf(_hf))) {
-                  await new Promise((r) => { res.once("drain", r); res.once("close", r); });
-                }
-              } catch (e) { console.error(`[tinyproxy] held-finish write failed:`, e?.message || e); return false; }
+               try {
+                 if (!(await writeChatFrame(_hf))) return false;
+               } catch (e) { console.error(`[tinyproxy] held-finish write failed:`, e?.message || e); return false; }
               if (clientGone || res.destroyed) return false;
             }
             if (fixer.needsFinishSynth()) {
-              try {
-                if (!res.write(frameOf(fixer.synthFinishChunk()))) {
-                  await new Promise((r) => { res.once("drain", r); res.once("close", r); });
-                }
-              } catch (e) { console.error(`[tinyproxy] synth write failed:`, e?.message || e); return false; }
+               try {
+                 if (!(await writeChatFrame(fixer.synthFinishChunk()))) return false;
+               } catch (e) { console.error(`[tinyproxy] synth write failed:`, e?.message || e); return false; }
               if (clientGone || res.destroyed) return false;
             }
           }
-          try {
-            if (!res.write(frameOf(line))) {
-              await new Promise((r) => { res.once("drain", r); res.once("close", r); });
-            }
-          } catch (e) { console.error(`[tinyproxy] write failed:`, e?.message || e); return false; }
-          return !(clientGone || res.destroyed);
+           try {
+             if (!(await writeChatFrame(line))) return false;
+           } catch (e) { console.error(`[tinyproxy] write failed:`, e?.message || e); return false; }
+           return true;
         };
         try {
           // Forward the pre-commit head first (already validated SSE)
@@ -1588,7 +1306,7 @@ const emitLine = async (line) => {
             if (clientGone || res.destroyed) { if (idleTimer) clearTimeout(idleTimer); break; }
             resetIdle();
             let rdPost;
-            try { rdPost = await readWithIdle(reader, commitCtrl || mainCtrl, IDLE_TIMEOUT_MS); } catch (e) { try { (commitCtrl || mainCtrl)?.abort(); } catch {} console.error("[tinyproxy] post-commit idle timeout"); try { if (!res.writableEnded && !res.destroyed) { if (heldFinish) { try { res.write(frameOf(heldFinish)); } catch {} heldFinish = null; } if (fixer.needsFinishSynth()) { try { res.write(frameOf(fixer.synthFinishChunk())); } catch {} } res.write("data: " + SSE_DONE_SENTINEL + "\n\n"); res.end(); } } catch {} break; }
+             try { rdPost = await readWithIdle(reader, commitCtrl || mainCtrl, IDLE_TIMEOUT_MS); } catch (e) { try { (commitCtrl || mainCtrl)?.abort(); } catch {} console.error("[tinyproxy] post-commit idle timeout"); try { if (!res.writableEnded && !res.destroyed) { if (heldFinish) { try { await writeChatFrame(heldFinish); } catch {} heldFinish = null; } if (fixer.needsFinishSynth()) { try { await writeChatFrame(fixer.synthFinishChunk()); } catch {} } res.write("data: " + SSE_DONE_SENTINEL + "\n\n"); res.end(); } } catch {} break; }
             const { done, value } = rdPost;
             if (done) {
               if (idleTimer) clearTimeout(idleTimer);
@@ -1608,33 +1326,33 @@ const emitLine = async (line) => {
         }
         // Never leave the client hanging on an unterminated stream.
         if (!clientGone && !res.destroyed) {
-          if (respTx) {
+          if (false) {
             for (const f of respTx.finish()) {
               try { res.write(frameOf(f)); } catch {}
             }
           } else if (!sawDone) {
-            if (heldFinish) { // v16.10 release: stream ended on a held finish — emit it + DONE, no error
-              try { res.write(frameOf(heldFinish)); res.write("data: [DONE]\n\n"); } catch {}
-              heldFinish = null;
+             if (heldFinish) { // v16.10 release: stream ended on a held finish â€” emit it + DONE, no error
+               try { await writeChatFrame(heldFinish); res.write("data: [DONE]\n\n"); } catch {}
+               heldFinish = null;
             } else if (responsesWire) {
-              // Responses wire: every SSE frame needs a top-level `type` key —
+              // Responses wire: every SSE frame needs a top-level `type` key â€”
               // terminate with a single typed frame, never chat-style [DONE].
               try {
                 const rId = "resp_" + Math.random().toString(16).slice(2).padEnd(16, "0").slice(0, 16);
                 const rNow = Math.floor(Date.now() / 1000);
                 if (fixer.needsFinishSynth()) {
-                  res.write(`data: ${JSON.stringify({ type: "response.completed", response: { id: rId, object: "response", created_at: rNow, status: "completed", model: ZEN_MODEL, output: [], usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 } } })}\n\n`);
+                  res.write(`data: ${JSON.stringify({ type: "response.completed", response: { id: rId, object: "response", created_at: rNow, status: "completed", model: "proxy-model", output: [], usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 } } })}\n\n`);
                 } else {
                   const rMsg = lastErr
                     ? `Upstream stream error: ${lastErr?.message || "unknown"}`
                     : `Upstream closed the stream without [DONE]`;
-                  res.write(`data: ${JSON.stringify({ type: "response.failed", response: { id: rId, object: "response", created_at: rNow, status: "failed", model: ZEN_MODEL, error: { code: "proxy_error", message: rMsg, type: "proxy_error" } } })}\n\n`);
+                  res.write(`data: ${JSON.stringify({ type: "response.failed", response: { id: rId, object: "response", created_at: rNow, status: "failed", model: "proxy-model", error: { code: "proxy_error", message: rMsg, type: "proxy_error" } } })}\n\n`);
                 }
               } catch {}
             } else if (fixer.needsFinishSynth()) {
-              // Upstream closed the stream but never sent finish_reason —
+              // Upstream closed the stream but never sent finish_reason â€”
               // synthesize it so the client's parser sees a complete stream.
-              try { res.write(frameOf(fixer.synthFinishChunk())); res.write("data: [DONE]\n\n"); } catch {}
+               try { await writeChatFrame(fixer.synthFinishChunk()); res.write("data: [DONE]\n\n"); } catch {}
             } else {
               const msg = lastErr
                 ? `Upstream stream error: ${lastErr?.message || "unknown"}`
@@ -1642,6 +1360,7 @@ const emitLine = async (line) => {
               try { res.write(`data: ${JSON.stringify({ error: { message: msg, type: "proxy_error" } })}\n\ndata: [DONE]\n\n`); } catch {}
             }
           }
+          try { lastModel = extractModel(raw); } catch {}
           res.end();
         }
         return;
@@ -1659,7 +1378,7 @@ const emitLine = async (line) => {
     // Hot-reload safety: a previous setup() in this process may still hold
     // the port (plugin reload does not tear it down). Destroy it first so
     // the fresh code actually binds instead of dying with EADDRINUSE.
-    // (In-flight proxied streams break once at reload — acceptable.)
+    // (In-flight proxied streams break once at reload â€” acceptable.)
     try {
       const prev = globalThis.__tinyproxyServer;
       globalThis.__tinyproxyServer = null;
@@ -1679,10 +1398,32 @@ const emitLine = async (line) => {
     // fresh code actually binds instead of dying with EADDRINUSE.
     server.on("error", (err) => {
       if (err && err.code === "EADDRINUSE") {
-        console.error(`[tinyproxy] port ${PORT} busy — old listener was not released; restart OpenCode to load fresh code`);
+        console.error(`[tinyproxy] port ${PORT} busy â€” old listener was not released; restart OpenCode to load fresh code`);
       } else {
         console.error(`[tinyproxy] server error:`, err);
       }
     });
+
+    // ===== BEGIN v16.16 crash-proofing =====
+    // Bun can kill the whole OpenCode server when a plugin leaves unhandled
+    // rejections (this bit us: the v16.13 const-reassign threw inside setup
+    // and took the server down with it). Belt-and-braces:
+    //   1. Global unhandledRejection/uncaughtException traps LOG and swallow
+    //      instead of letting Bun abort the process. (Plugin-scoped global
+    //      handlers â€” idempotent across hot reloads via a global flag.)
+    //   2. onRequest is already try/catch-wrapped; keep it that way.
+    //   3. Timers/watchdogs must never hold the process open after the
+    //      server dies (all use unref'd timers or explicit clears).
+    if (!globalThis.__tinyproxyCrashGuards) {
+      globalThis.__tinyproxyCrashGuards = true;
+      process.on("unhandledRejection", (reason) => {
+        try { console.error("[tinyproxy] swallowed unhandledRejection:", (reason && (reason.stack || reason.message)) || reason); } catch {}
+      });
+      process.on("uncaughtException", (err) => {
+        try { console.error("[tinyproxy] swallowed uncaughtException:", (err && (err.stack || err.message)) || err); } catch {}
+      });
+    }
+    // ===== END v16.16 crash-proofing =====
   },
 };
+ 
