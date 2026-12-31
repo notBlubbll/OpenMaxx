@@ -25,6 +25,7 @@ module.exports = plugin.defineWindow(ctx => {
   const popup = ctx.GetService("Popover")
   const favorites = ctx.GetService("Store").Value("favorites", [])
   const recent = ctx.GetService("Store").Value("recent", [])
+  const quickbtn = ctx.GetService("Store").Value("quickbtn", true)
   let picker = null
   const layout = ctx.GetService("Layout")
   const changed = ctx.CreateSignal()
@@ -273,13 +274,14 @@ module.exports = plugin.defineWindow(ctx => {
     })
   }
   ctx.AddCommand({ id: "open", title: "OpenMaxx: Agent models", run: () => layout.OpenPanel("main") })
-  ctx.AddSlot({ id: "shortcut", at: "sidebar.footer", render: view =>
-    ui.button({ key: "openmaxx", text: "OpenMaxx", size: "small", onPress: view.Handler(() => layout.OpenPanel("main")) }) })
+  ctx.AddSlot({ id: "shortcut", at: "sidebar.footer", render: view => quickbtn.Get()
+    ? ui.button({ key: "openmaxx", text: "OpenMaxx", size: "small", onPress: view.Handler(() => layout.OpenPanel("main")) })
+    : null })
   ctx.AddPanel({
     id: "main", title: "OpenMaxx", icon: "models",
     render(view) {
       const tab = sessions.Routed()
-      return view.Memo("controls", `${tab?.id}:${changed.Version()}:${search.Version()}`, () => {
+      return view.Memo("controls", `${tab?.id}:${changed.Version()}:${search.Version()}:${quickbtn.Version()}`, () => {
         const text = (s, strong = false) => ui.text(s, { size: strong ? 12 : 11, weight: strong ? "medium" : "regular",
           color: strong ? "text-strong" : "text-weak", truncate: true, minW: 0, shrink: true })
         const row = children => ui.row({ w: "full", gap: 6, align: "center" }, children)
@@ -292,6 +294,11 @@ module.exports = plugin.defineWindow(ctx => {
           hover: "surface-hover", press: "surface-press", focusable: true, label: help, help, onPress: handler(action),
         }, [text(label, true), spacer(), ui.icon("chevron-down", { size: 12, color: "icon-weak" })])
         const rows = []
+        rows.push(row([spacer(), ui.button({
+          key: "quickbtn", text: quickbtn.Get() ? "On · Quickbtn" : "Off · Quickbtn",
+          size: "small", variant: "outline",
+          onPress: view.Handler(() => quickbtn.Set(!quickbtn.Get())),
+        }), spacer()]))
         const draft = draftFor(tab)
         const count = draft ? Object.keys(draft.changes).length + Object.keys(draft.toolChanges || {}).length + Number(draft.direct !== undefined) + Number(!!(draft.sync || draft.makeDefault)) : 0
         const footer = []

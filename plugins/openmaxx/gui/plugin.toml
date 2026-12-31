@@ -11,3 +11,6 @@ name = "favorites"
 
 [[stores]]
 name = "recent"
+
+[[stores]]
+name = "quickbtn"

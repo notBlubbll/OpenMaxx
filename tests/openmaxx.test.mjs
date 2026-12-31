@@ -302,7 +302,7 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   session.list = ({ parentID }) => ({ data: parentID === root.id ? [child] : [] })
   session.switchModel = ({ model }) => { child.model = model }
   const jobs = []
-  let panel, popup, query = "", visible = false
+  let panel, popup, shortcut, query = "", visible = false
   const editor = { SetText: s => { query = s }, Version: () => query, Text: () => query }
   const ui = new Proxy({}, { get: (_, kind) => (props, children) => {
     if (kind === "text" && children.weight !== undefined) assert.ok(["medium", "regular"].includes(children.weight))
@@ -310,7 +310,7 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   } })
   const services = {
     Popover: { Open() { visible = true }, Close() { visible = false } },
-    Store: { Value: (_, value) => ({ Get: () => value, Set: v => { value = v } }) },
+    Store: { Value: (_, value) => ({ Get: () => value, Set: v => { value = v }, Version: () => JSON.stringify(value) }) },
     Sessions: { Routed: () => ({ id: "ses_gui" }), RoutedChanged: { Connect() {} } },
     Server: {
       OnEvent: name => ({ Connect: fn => { events[name] = fn } }),
@@ -320,7 +320,7 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   }
   const ctx = {
     GetService: name => services[name], CreateEditor: () => editor, CreateSignal: () => ({ Fire() {}, Version: () => 1 }),
-    AddSlot() {}, AddCommand() {}, AddPanel: p => { panel = p }, AddPopover: p => { popup = p },
+    AddSlot: s => { shortcut = s }, AddCommand() {}, AddPanel: p => { panel = p }, AddPopover: p => { popup = p },
   }
   vm.runInNewContext(await readFile(new URL("../plugins/openmaxx/gui/init.js", import.meta.url), "utf8"), {
     module: {}, require: id => id === "@opencode/ui" ? ui : { defineWindow: fn => fn(ctx) },
@@ -342,6 +342,15 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
     await Promise.all(jobs)
   }
   await Promise.all(jobs)
+  const shortcutView = { Handler: fn => fn }
+  assert.equal(shortcut.render(shortcutView).props.key, "openmaxx")
+  assert.equal(find("quickbtn").text, "On · Quickbtn")
+  await press("quickbtn")
+  assert.equal(shortcut.render(shortcutView), null)
+  assert.equal(find("quickbtn").text, "Off · Quickbtn")
+  assert.equal(find("save"), undefined)
+  await press("quickbtn")
+  assert.equal(shortcut.render(shortcutView).props.key, "openmaxx")
   assert.equal(find("sync-session"), undefined)
   child.model = { ...root.model, variant: "high" }
   events["session.updated"]({})
