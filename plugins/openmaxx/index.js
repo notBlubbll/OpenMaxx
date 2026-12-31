@@ -10,6 +10,23 @@ const rpc = { id: "openmaxx.panel", events: {}, methods: { state: method, save: 
 const directKey = id => `direct:${id}`
 const overridesKey = id => `roles:${id}`
 const globalDirect = "default:direct"
+const toolKey = id => `tools:${id}`
+const toolGroups = {
+  "Read files": ["read"],
+  "Search files": ["grep", "glob", "list", "lsp"],
+  "Edit files": ["edit", "write", "patch", "apply_patch", "multiedit"],
+  "Shell": ["shell", "bash"],
+  "Web": ["websearch", "webfetch", "codesearch"],
+  "Delegate": ["subagent", "task"],
+  "Code Mode": ["execute"],
+  "Skills": ["skill"],
+  "Ask user": ["question"],
+  "Findings": ["write_findings"],
+  "Image generation": ["prism_generate_image"],
+}
+const groups = Object.keys(toolGroups)
+const toolGroup = new Map(Object.entries(toolGroups).flatMap(([group, names]) => names.map(name => [name, group])))
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const folder = () => join(process.env.OPENCODE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode"), "agents")
 
 async function agent(role) {
@@ -54,11 +71,11 @@ export default {
       }
     })
     const parents = new Map()
-    async function overrides(sessionID) {
+    async function overrides(sessionID, key = overridesKey) {
       const merged = {}
       let id = sessionID
       for (let depth = 0; id && depth <= 4; depth++) {
-        const values = await store.get(overridesKey(id))
+        const values = await store.get(key(id))
         for (const [role, value] of Object.entries(values || {})) {
           if (roles.has(role) && !(role in merged)) merged[role] = value
         }
@@ -75,6 +92,11 @@ export default {
       return Object.fromEntries(Object.entries(merged).filter(([, value]) => value))
     }
     const isDirect = async id => (await store.get(directKey(id))) ?? !!await store.get(globalDirect)
+    const disabled = async (id, name) => {
+      const role = name === "Execution" ? "coordinator" : name
+      if (!roles.has(role)) return []
+      return (await overrides(id, toolKey))[role] ?? (await store.get("default:tools"))?.[role] ?? []
+    }
     async function state({ sessionID }) {
       if (!/^ses_[\w-]+$/.test(sessionID)) throw Error("Select an active session")
       const models = {}, originals = {}
@@ -84,16 +106,32 @@ export default {
         if (typeof original === "string") originals[role] = original
       }
       const local = await overrides(sessionID)
+      const defaultTools = await store.get("default:tools") || {}
+      const tools = { ...defaultTools, ...await overrides(sessionID, toolKey) }
       return { sessionID, direct: await isDirect(sessionID), defaultDirect: !!await store.get(globalDirect),
-        defaults: models, models: { ...models, ...local }, originals, local }
+        defaults: models, models: { ...models, ...local }, originals, local, groups, tools, defaultTools }
     }
     await ctx.session.hook("context", async event => {
+      const blocked = await disabled(event.sessionID, event.agent)
+      for (const name of Object.keys(event.tools)) {
+        if (blocked.includes(toolGroup.get(name))) delete event.tools[name]
+      }
+      if (blocked.length) event.system.push({ type: "text", text: `OpenMaxx disabled these tool groups for this role: ${blocked.join(", ")}. Respect these restrictions. If a required tool is unavailable, report the limitation.` })
       if (!await isDirect(event.sessionID)) return
       delete event.tools.subagent
       delete event.tools.task
       event.system.push({ type: "text", text: "OpenMaxx is OFF for this session. Perform work directly. Skip all delegation instructions and do not create child sessions." })
     })
     await ctx.tool.hook("execute.before", async event => {
+      const group = toolGroup.get(event.tool)
+      if (group) {
+        let role = event.agent
+        if (!role && event.sessionID && ctx.session.get) {
+          const result = await ctx.session.get({ sessionID: event.sessionID })
+          role = (result.data ?? result).agent
+        }
+        if ((await disabled(event.sessionID, role)).includes(group)) throw Error(`${group} disabled for ${role} by OpenMaxx`)
+      }
       if (!["subagent", "task"].includes(event.tool)) return
       if (await isDirect(event.sessionID)) throw Error("OpenMaxx is off for this session. Work directly.")
       const input = event.input || {}
@@ -130,6 +168,25 @@ export default {
           else delete local[role]
         }
         const files = [], settings = []
+        const edits = input.toolChanges || {}
+        if (makeDefault || sync || Object.keys(edits).length) {
+          const next = makeDefault ? { ...before.tools } : sync ? (child ? { followGlobal: true } : {}) : { ...await store.get(toolKey(sessionID)) }
+          for (const role of Object.keys(edits)) {
+            const list = edits[role]
+            if (!roles.has(role) || !Array.isArray(list) || list.some(g => !groups.includes(g))) throw Error("Invalid tool selection")
+          }
+          for (const role of roles) {
+            if (!makeDefault && !sync && !(role in edits)) continue
+            if (!same(expected?.tools?.[role], before.tools[role]) || !same(expected?.defaultTools?.[role], before.defaultTools[role]))
+              throw Error("Tool settings changed. Abort and refresh.")
+            if (!(role in edits)) continue
+            const list = groups.filter(g => edits[role].includes(g))
+            if (!makeDefault && !child && same(list, before.defaultTools[role] || [])) delete next[role]
+            else next[role] = list
+          }
+          if (makeDefault) settings.push(["default:tools", next])
+          settings.push([toolKey(sessionID), makeDefault ? (child ? { followGlobal: true } : undefined) : next])
+        }
         const result = Object.keys(changes).length ? await ctx.model.list() : []
         const models = result.data ?? result.models ?? result
         for (const [role, model] of Object.entries(changes)) {

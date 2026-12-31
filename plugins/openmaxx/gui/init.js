@@ -30,13 +30,20 @@ module.exports = plugin.defineWindow(ctx => {
   const changed = ctx.CreateSignal()
   let state, error, generation = 0, pending = false
   const drafts = new Map()
+  let expanded = ""
   const tabKey = tab => JSON.stringify([tab?.serverId, tab?.id])
   const draftFor = tab => drafts.get(tabKey(tab))
   function stage(role, value) {
     if (picker) { picker = null; popup.Close() }
     const key = tabKey(sessions.Routed())
     const draft = drafts.get(key) || { expected: state, changes: {} }
-    if (role === "makeDefault") {
+    if (role === "tools") {
+      const { agent, blocked } = value
+      const initial = (draft.sync ? draft.expected.defaultTools : draft.expected.tools)[agent] || []
+      draft.toolChanges ??= {}
+      if (JSON.stringify(initial) === JSON.stringify(blocked)) delete draft.toolChanges[agent]
+      else draft.toolChanges[agent] = blocked
+    } else if (role === "makeDefault") {
       draft.makeDefault = value
       draft.sync = false
     } else if (role === "direct") {
@@ -44,7 +51,7 @@ module.exports = plugin.defineWindow(ctx => {
       else draft.direct = value
     } else if (value === (draft.sync ? draft.expected.defaults : draft.expected.models)[role] && value !== "") delete draft.changes[role]
     else draft.changes[role] = value
-    if (draft.sync || draft.makeDefault || Object.keys(draft.changes).length || draft.direct !== undefined) drafts.set(key, draft)
+    if (draft.sync || draft.makeDefault || Object.keys(draft.changes).length || Object.keys(draft.toolChanges || {}).length || draft.direct !== undefined) drafts.set(key, draft)
     else drafts.delete(key)
     error = ""
     changed.Fire()
@@ -202,7 +209,7 @@ module.exports = plugin.defineWindow(ctx => {
         }, [text(label, true), spacer(), ui.icon("chevron-down", { size: 12, color: "icon-weak" })])
         const rows = []
         const draft = draftFor(tab)
-        const count = draft ? Object.keys(draft.changes).length + Number(draft.direct !== undefined) + Number(!!(draft.sync || draft.makeDefault)) : 0
+        const count = draft ? Object.keys(draft.changes).length + Object.keys(draft.toolChanges || {}).length + Number(draft.direct !== undefined) + Number(!!(draft.sync || draft.makeDefault)) : 0
         const footer = []
         if (draft && state) {
           footer.push(row([
@@ -235,10 +242,36 @@ module.exports = plugin.defineWindow(ctx => {
               const name = model?.name || base.slice(base.indexOf("/") + 1) || "Inherit parent model"
               const key = `model-${rowID}`
               const title = role === "research-worker" ? "Research worker" : role[0].toUpperCase() + role.slice(1)
-              const header = [text((saved !== state.models[role] ? "• " : "") + title, true), text("· " + description), spacer()]
+              const names = state.groups || []
+              const blocked = draft?.toolChanges?.[role] ?? (draft?.sync ? draft.expected.defaultTools : state.tools)?.[role] ?? []
+              const dirty = saved !== state.models[role] || JSON.stringify(blocked) !== JSON.stringify(state.tools?.[role] || [])
+              const header = [text((dirty ? "• " : "") + title, true), text("· " + description), spacer()]
+              header.push(button(`tools-${rowID}`, `Tools ${names.length - blocked.length}/${names.length}`, () => {
+                expanded = expanded === rowID ? "" : rowID
+                changed.Fire()
+              }))
               if (!draft?.sync && typeof reset === "string" && reset !== saved && proposed !== "") header.push(button(`reset-${rowID}`, "Reset", () => stage(role, "")))
               const display = base ? `${base.split("/")[0]} / ${name.replace(/Abliterated Value/i, "AV")}  ${label(effort)}` : name
               const card = [row(header), row([select(key, display, () => open(role, base, effort, key), base || "Choose model")])]
+              if (expanded === rowID) {
+                const set = list => stage("tools", { agent: role, blocked: list })
+                card.push(text("Checked tools follow OpenCode permissions."))
+                const checkbox = group => {
+                  const checked = !blocked.includes(group)
+                  return ui.frame({
+                    key: `tool-${rowID}-${group}`, direction: "row", align: "center", gap: 5,
+                    grow: 1, w: 0, minW: 0, h: 26, px: 5, radius: 5, hover: "surface-hover",
+                    focusable: true, label: `${group}: ${checked ? "enabled" : "disabled"}`,
+                    onPress: handler(() => set(names.filter(g => g === group ? checked : blocked.includes(g)))),
+                  }, [ui.text(checked ? "☑" : "☐", { size: 15, color: checked ? "text-strong" : "text-weak" }), text(group, checked)])
+                }
+                for (let i = 0; i < names.length; i += 2) {
+                  card.push(row([checkbox(names[i]), names[i + 1] ? checkbox(names[i + 1]) : ui.frame({ grow: 1, w: 0 })]))
+                }
+                card.push(row([button(`all-${rowID}`, "All", () => set([])),
+                  button(`none-${rowID}`, "None", () => set(names)),
+                  button(`defaults-${rowID}`, "Defaults", () => set(state.defaultTools[role] || []))]))
+              }
               rows.push(ui.col({ key: rowID, w: "full", shrink: false, pl: depth * 14 }, [
                 ui.col({ w: "full", gap: 3, px: 6, py: 4, radius: 6, fill: "surface-1" }, card),
               ]))

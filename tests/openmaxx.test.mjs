@@ -104,6 +104,30 @@ test("session overrides reach nested spawns, Sync clears them and Make default p
   assert.match(await read("edit"), /org\/test#low/)
 })
 
+test("role tools filter calls in child sessions and respect sync, alias and global defaults", async t => {
+  const { hooks, rpc } = await setup(t)
+  const sessionID = "ses_test"
+  const save = async input => rpc.save({ sessionID, expected: await rpc.state({ sessionID }), ...input })
+  const tools = async (id, agent) => {
+    const event = { sessionID: id, agent, tools: { patch: {}, edit: {}, shell: {}, read: {}, subagent: {} }, system: [] }
+    await hooks.context(event)
+    return Object.keys(event.tools)
+  }
+  const toolChanges = { coordinator: ["Edit files", "Shell"], "research-worker": ["Delegate"] }
+  assert.ok((await save({ toolChanges: { edit: ["unknown"] } })).error)
+  await save({ toolChanges })
+  assert.deepEqual(await tools("ses_child", "Execution"), ["read", "subagent"])
+  assert.ok((await tools("ses_other", "coordinator")).includes("shell"))
+  assert.ok(!(await tools("ses_child", "research-worker")).includes("subagent"))
+  await assert.rejects(hooks["execute.before"]({ sessionID, agent: "coordinator", tool: "patch" }), /disabled/)
+  await save({ sync: true })
+  assert.ok((await tools(sessionID, "coordinator")).includes("shell"))
+  await save({ makeDefault: true, toolChanges })
+  assert.deepEqual(await tools("ses_other", "coordinator"), ["read", "subagent"])
+  await save({ toolChanges: { coordinator: [] } })
+  assert.ok((await tools(sessionID, "coordinator")).includes("shell"))
+})
+
 test("Desktop stages model, effort, reset and direct mode until Save; Abort discards them", async t => {
   const { rpc, read } = await setup(t)
   const jobs = []
@@ -146,6 +170,18 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
     await Promise.all(jobs)
   }
   await Promise.all(jobs)
+  await press("tools-research-worker-linked")
+  await press("tool-research-worker-linked-Shell")
+  assert.equal(find("tools-research-worker").text, "Tools 10/11")
+  await press("abort")
+  assert.equal(find("tools-research-worker").text, "Tools 11/11")
+  await press("tools-edit")
+  await press("none-edit")
+  await press("save")
+  assert.equal(find("tools-edit").text, "Tools 0/11")
+  await press("defaults-edit")
+  await press("save")
+  assert.equal(find("tools-edit").text, "Tools 11/11")
   await press("model-research-worker-linked")
   await press("demo/plain")
   assert.equal(find("model-research-worker").help, "demo/plain")
