@@ -10,6 +10,8 @@ OpenMaxx pairs a set of Markdown agents with an OpenCode Desktop sidebar. You ca
 
 Open **OpenMaxx** in the sidebar or run **OpenMaxx: Agent models** from the command palette.
 
+![OpenMaxx sidebar showing the agent hierarchy, model selections, reasoning levels, and Tools buttons](openmaxx-sidebar.png)
+
 Changes stay in a draft for the selected session in this window. A dot marks each edited role. **Save** applies the draft to this session. **Abort** discards it. Switching sessions keeps each draft separate until you close the window. Favorites and recent choices update immediately.
 
 | Control | What changes | Scope |
