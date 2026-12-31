@@ -5,9 +5,10 @@ const groups = [
   ["Workflow", [
     ["process", 0, "Plans and reviews the task"],
     ["detective", 1, "Combines findings"],
-    ["research-worker", 2, "Checks one question"],
+    ["research-worker", 2, "Shared with Research"],
     ["coordinator", 1, "Assigns changes"],
     ["research", 2, "Traces missing details"],
+    ["research-worker", 3, "Shared with Detective", "research-worker-linked"],
     ["edit", 2, "Edits and runs checks"],
   ]],
   ["Other agents", [
@@ -94,11 +95,11 @@ module.exports = plugin.defineWindow(ctx => {
     const variants = (m.variants || []).filter(v => v.enabled !== false && !v.disabled).map(v => v.id)
     return [...new Set((variants.length ? variants : m.capabilities?.reasoning?.effort || []).filter(v => v && v !== "default"))]
   }
-  function open(role, base, effort) {
+  function open(role, base, effort, anchorKey) {
     search.SetText("")
     picker = { role, base, effort, tab: sessions.Routed() }
     changed.Fire()
-    popup.Open({ id: "models", anchorKey: `model-${role}`, side: "bottom", align: "start", gap: 5 })
+    popup.Open({ id: "models", anchorKey, side: "bottom", align: "start", gap: 5 })
   }
   const label = v => ({ medium: "Med", xhigh: "XHigh" }[v] || (v ? v[0].toUpperCase() + v.slice(1) : ""))
   ctx.AddPopover({
@@ -225,20 +226,20 @@ module.exports = plugin.defineWindow(ctx => {
         if (state && tab?.id === state.sessionID) {
           for (const [group, roles] of groups) {
             rows.push(row([text(group, true), ui.frame({ grow: 1, h: 1, fill: "border-weak" })]))
-            for (const [role, depth, description] of roles) {
+            for (const [role, depth, description, rowID = role] of roles) {
               const proposed = draft?.changes[role]
               const reset = draft?.makeDefault && !state.local[role] ? state.originals[role] : state.defaults[role]
               const saved = proposed === "" ? reset : proposed ?? (draft?.sync ? draft.expected.defaults[role] : state.models[role])
               const [base, effort] = (saved ?? defaults[role] ?? "").split("#")
               const model = catalog.find(m => ref(m) === base)
               const name = model?.name || base.slice(base.indexOf("/") + 1) || "Inherit parent model"
-              const key = `model-${role}`
+              const key = `model-${rowID}`
               const title = role === "research-worker" ? "Research worker" : role[0].toUpperCase() + role.slice(1)
               const header = [text((saved !== state.models[role] ? "• " : "") + title, true), text("· " + description), spacer()]
-              if (!draft?.sync && typeof reset === "string" && reset !== saved && proposed !== "") header.push(button(`reset-${role}`, "Reset", () => stage(role, "")))
+              if (!draft?.sync && typeof reset === "string" && reset !== saved && proposed !== "") header.push(button(`reset-${rowID}`, "Reset", () => stage(role, "")))
               const display = base ? `${base.split("/")[0]} / ${name.replace(/Abliterated Value/i, "AV")}  ${label(effort)}` : name
-              const card = [row(header), row([select(key, display, () => open(role, base, effort), base || "Choose model")])]
-              rows.push(ui.col({ key: role, w: "full", shrink: false, pl: depth * 14 }, [
+              const card = [row(header), row([select(key, display, () => open(role, base, effort, key), base || "Choose model")])]
+              rows.push(ui.col({ key: rowID, w: "full", shrink: false, pl: depth * 14 }, [
                 ui.col({ w: "full", gap: 3, px: 6, py: 4, radius: 6, fill: "surface-1" }, card),
               ]))
             }

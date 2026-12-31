@@ -1,5 +1,5 @@
 ---
-description: "🔎 Investigate one focused question for detective."
+description: "🔎 Investigate one focused question for Detective or Research."
 mode: "subagent"
 steps: 100
 color: "#7aa2f7"

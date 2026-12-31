@@ -38,10 +38,14 @@ flowchart TD
     D -->|Findings| P
     P -->|Implementation needed| C[Coordinator]
     C --> R[Research a missing detail]
+    R -->|Independent lookups| W
+    W -->|Focused findings| R
     C --> E[Edit and verify]
     E -->|Changes and tests| C
     C -->|Results| P
 ```
+
+Detective and Research share `research-worker`. The sidebar shows it under both parents. Changing either row updates the same draft, model and reasoning level. Research handles single lookups directly and can split independent questions across workers.
 
 Independent edits can run together. Changes to the same file stay with one editor. Research and edit reports live under `.opencode-findings/` in the working directory. The primary session can answer a read-only request without starting an edit.
 
