@@ -104,6 +104,21 @@ test("validate the entire draft before writing and reject stale edits", async t 
   assert.match(await read("edit"), /demo\/plain/)
 })
 
+test("spawn labels follow the agent even for research tasks", async t => {
+  const { hooks } = await setup(t)
+  const spawn = async (agent, description, extra = {}) => {
+    const event = { sessionID: "ses_test", tool: "subagent", input: { agent, description, ...extra } }
+    await hooks["execute.before"](event)
+    return event.input.description
+  }
+  assert.equal(await spawn("process", "[🔎 Process] Verify SQL"), "[⚡ Process] Verify SQL")
+  assert.equal(await spawn("process", "[🤖Process] Launch", { model: "demo/plain" }), "[⚡ Process] Launch")
+  assert.equal(await spawn("research", "[🔎 Research] Trace"), "[🔎 Research] Trace")
+  assert.equal(await spawn("research-worker", "[SQL] Check"), "[🔎 Research Worker] [SQL] Check")
+  assert.equal(await spawn("custom", "Check"), "Check")
+  assert.equal(await spawn("process", "Continue", { sessionID: "ses_child" }), "Continue")
+})
+
 test("session overrides reach nested spawns, Sync clears them and Make default publishes them", async t => {
   const { rpc, hooks, read } = await setup(t)
   const sessionID = "ses_test"

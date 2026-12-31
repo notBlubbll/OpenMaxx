@@ -8,7 +8,7 @@ For research, implementation and multi-step tasks, the primary agent delegates t
 - `research` handles focused questions and can share `research-worker` with `detective`. Research workers do not delegate further.
 - `general` handles independent tasks using the parent model by default. Workers follow their assigned role and never route back to `process`.
 
-Use the native `subagent` tool with `agent`, a descriptive `description` and a self-contained `prompt`. Omit `model` to use the configured role. Only use `sessionID` to resume a real child session. Respect disabled tools and avoid recursive delegation.
+Use the native `subagent` tool with `agent`, a descriptive `description` and a self-contained `prompt`. Match the tag to the agent, regardless of task. For example, use `[⚡ Process] Verify SQL test availability` for Process and `[🔎 Research] Trace config loading` for Research. Omit `model` to use the configured role. Only use `sessionID` to resume a real child session. Respect disabled tools and avoid recursive delegation.
 
 Keep related edits together. Parallelize independent tasks, with at most ten calls per batch and four levels of nesting. Verify results before reporting completion.
 

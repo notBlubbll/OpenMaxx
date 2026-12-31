@@ -4,6 +4,12 @@ import { homedir } from "node:os"
 import { randomUUID } from "node:crypto"
 
 const roles = new Set(["process", "detective", "coordinator", "general", "research", "research-worker", "edit", "explore", "title"])
+const tags = {
+  process: "⚡ Process", detective: "🕵️ Detective", coordinator: "🤖 Coordinator",
+  Execution: "🤖 Execution", general: "🤖 General", research: "🔎 Research",
+  "research-worker": "🔎 Research Worker", edit: "✏️ Edit", explore: "🔎 Explore",
+}
+const rolePrefix = /^\s*\[\s*(?:\p{Extended_Pictographic}\uFE0F?\s*)?(?:process|detective|coordinator|execution|general|research(?:[ -]?worker)?|edit|explore)\s*\]\s*/iu
 const obj = { type: "object", additionalProperties: true }
 const method = { input: obj, output: obj }
 const rpc = { id: "openmaxx.panel", events: {}, methods: { state: method, save: method } }
@@ -151,11 +157,17 @@ export default {
       if (!["subagent", "task"].includes(event.tool)) return
       if (await isDirect(event.sessionID)) throw Error("OpenMaxx is off for this session. Work directly.")
       const input = event.input || {}
-      if (input.sessionID || input.model) return
+      if (input.sessionID) return
       const role = input.agent === "Execution" ? "coordinator" : input.agent
       if (!roles.has(role)) return
+      const tag = tags[input.agent]
+      if (tag && typeof input.description === "string" && input.description.trim()) {
+        const label = input.description.replace(rolePrefix, "").trim()
+        event.input = { ...input, description: `[${tag}] ${label}`.trim() }
+      }
+      if (input.model) return
       const model = (await overrides(event.sessionID))[role]
-      if (model) event.input = { ...input, model }
+      if (model) event.input = { ...event.input, model }
     })
     await ctx.session.hook("experimental.model.resolve", async event => {
       if (event.kind !== "title") return
