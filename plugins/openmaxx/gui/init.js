@@ -28,6 +28,23 @@ module.exports = plugin.defineWindow(ctx => {
   const layout = ctx.GetService("Layout")
   const changed = ctx.CreateSignal()
   let state, error, generation = 0, pending = false
+  const drafts = new Map()
+  const tabKey = tab => JSON.stringify([tab?.serverId, tab?.id])
+  const draftFor = tab => drafts.get(tabKey(tab))
+  function stage(role, value) {
+    if (picker) { picker = null; popup.Close() }
+    const key = tabKey(sessions.Routed())
+    const draft = drafts.get(key) || { expected: state, changes: {} }
+    if (role === "direct") {
+      if (value === draft.expected.direct) delete draft.direct
+      else draft.direct = value
+    } else if (value === draft.expected.models[role] && value !== "") delete draft.changes[role]
+    else draft.changes[role] = value
+    if (Object.keys(draft.changes).length || draft.direct !== undefined) drafts.set(key, draft)
+    else drafts.delete(key)
+    error = ""
+    changed.Fire()
+  }
   let defaults = {}, catalog = []
   const current = tab => tab && sessions.Routed()?.id === tab.id && sessions.Routed()?.serverId === tab.serverId
   function load(update) {
@@ -41,10 +58,12 @@ module.exports = plugin.defineWindow(ctx => {
     if (!tab) return
     task.spawn(async () => {
       try {
-        const result = await server.RpcAsync("openmaxx.panel", update ? "change" : "state", { sessionID: tab.id, ...update })
-        if (token !== generation || !current(tab)) return
+        const result = await server.RpcAsync("openmaxx.panel", update ? "save" : "state", { sessionID: tab.id, ...update })
         const next = result.json?.output ?? result.json
+        if (next?.error) throw Error(next.error)
         if (!result.ok || next?.sessionID !== tab.id) throw Error("OpenMaxx server plugin unavailable")
+        if (update && draftFor(tab) === update) drafts.delete(tabKey(tab))
+        if (token !== generation || !current(tab)) return
         if (!update) {
           const get = path => server.RequestAsync("GET", path, undefined, { server: tab.serverId, directory: tab.directory })
           const [agents, models] = await Promise.all([get("/api/agent"), get("/api/model")])
@@ -92,7 +111,7 @@ module.exports = plugin.defineWindow(ctx => {
           if (!m || p !== picker || !current(p.tab)) return
           const id = ref(m)
           recent.Set([id, ...recent.Get().filter(x => x !== id)].slice(0, 5))
-          load({ role: p.role, model: id + (level ? "#" + level : "") })
+          stage(p.role, id + (level ? "#" + level : ""))
         }
         const matches = catalog.filter(m => query.every(q => `${ref(m)} ${m.name || ""}`.toLowerCase().includes(q)))
         const rows = [], seen = new Set()
@@ -177,26 +196,37 @@ module.exports = plugin.defineWindow(ctx => {
           hover: "surface-hover", press: "surface-press", focusable: true, label: help, help, onPress: handler(action),
         }, [text(label, true), spacer(), ui.icon("chevron-down", { size: 12, color: "icon-weak" })])
         const rows = []
+        const draft = draftFor(tab)
+        const count = draft ? Object.keys(draft.changes).length + Number(draft.direct !== undefined) : 0
+        const footer = []
+        if (draft && state) {
+          footer.push(row([
+            text(pending ? "Saving…" : `${count} unsaved ${count === 1 ? "change" : "changes"}`, true), spacer(),
+            button("abort", "Abort", () => { drafts.delete(tabKey(tab)); load() }),
+            ui.button({ key: "save", text: "Save", size: "small", disabled: pending, onPress: handler(() => load(draft)) }),
+          ]))
+        }
         if (!tab) rows.push(text("Open a session to manage agents."))
         if (error) rows.push(text(error))
         if (state && tab?.id === state.sessionID) {
-          rows.push(row([ui.col({ gap: 2, grow: 1 }, [text("Orchestration", true), text("This session only")]),
-            button("direct", state.direct ? "Off · Enable" : "On · Disable", () => load({ direct: !state.direct }))]))
+          const direct = draft?.direct ?? state.direct
+          rows.push(row([ui.col({ gap: 2, grow: 1 }, [text("Orchestration", true), text(draft?.direct !== undefined ? "This session · unsaved" : "This session only")]),
+            button("direct", direct ? "Off · Enable" : "On · Disable", () => stage("direct", !direct))]))
         }
         rows.push(row([text("Agent models · all sessions"), spacer(), button("refresh", pending ? "Syncing…" : "Refresh", () => load())]))
         if (state && tab?.id === state.sessionID) {
           for (const [group, roles] of groups) {
             rows.push(row([text(group, true), ui.frame({ grow: 1, h: 1, fill: "border-weak" })]))
             for (const [role, depth, description] of roles) {
-              const saved = state.models[role]
+                const proposed = draft?.changes[role]
+                const saved = proposed === "" ? draft.expected.originals[role] : proposed ?? state.models[role]
               const [base, effort] = (saved ?? defaults[role] ?? "").split("#")
               const model = catalog.find(m => ref(m) === base)
               const name = model?.name || base.slice(base.indexOf("/") + 1) || "Inherit parent model"
               const key = `model-${role}`
-              const save = value => load({ role, model: value })
               const title = role === "research-worker" ? "Research worker" : role[0].toUpperCase() + role.slice(1)
-              const header = [text(title, true), text("· " + description), spacer()]
-              if (state.modified?.[role]) header.push(button(`reset-${role}`, "Reset", () => save("")))
+                const header = [text((proposed !== undefined ? "• " : "") + title, true), text("· " + description), spacer()]
+                if (typeof state.originals?.[role] === "string" && proposed !== "") header.push(button(`reset-${role}`, "Reset", () => stage(role, "")))
               const display = base ? `${base.split("/")[0]} / ${name.replace(/Abliterated Value/i, "AV")}  ${label(effort)}` : name
               const card = [row(header), row([select(key, display, () => open(role, base, effort), base || "Choose model")])]
               rows.push(ui.col({ key: role, w: "full", shrink: false, pl: depth * 14 }, [
@@ -205,7 +235,10 @@ module.exports = plugin.defineWindow(ctx => {
             }
           }
         }
-        return ui.col({ key: "openmaxx-models", w: "full", h: "full", pad: 8, gap: 4, scrollY: true }, rows)
+        return ui.col({ key: "openmaxx-models", w: "full", h: "full", pad: 8, gap: 6 }, [
+          ui.col({ key: "roles", w: "full", grow: 1, minH: 0, gap: 4, scrollY: true }, rows),
+          ...footer,
+        ])
       })
     },
   })

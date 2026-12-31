@@ -34,7 +34,7 @@ async function setup(t) {
 test("direct mode is isolated and reversible", async t => {
   const { hooks, rpc } = await setup(t)
   const sessionID = "ses_one"
-  await rpc.change({ sessionID, direct: true })
+  await rpc.save({ sessionID, direct: true, expected: { direct: false } })
   const event = id => ({ sessionID: id, system: [], tools: { subagent: {}, task: {}, read: {} } })
   const a = event(sessionID), b = event("ses_other")
   await hooks.context(a)
@@ -42,7 +42,7 @@ test("direct mode is isolated and reversible", async t => {
   assert.deepEqual(Object.keys(a.tools), ["read"])
   assert.ok(b.tools.subagent)
   await assert.rejects(hooks["execute.before"]({ sessionID, tool: "subagent" }))
-  await rpc.change({ sessionID, direct: false })
+  await rpc.save({ sessionID, direct: false, expected: { direct: true } })
   assert.equal((await rpc.state({ sessionID })).direct, false)
 })
 
@@ -50,9 +50,9 @@ test("save, validate, sync alias and restore Markdown", async t => {
   const { read, rpc } = await setup(t)
   for (const role of ["process", "general", "coordinator", "title"]) {
     const before = await read(role)
-    const change = model => rpc.change({sessionID:"ses_test", role, model})
-    await assert.rejects(change("demo/org/test#max"))
-    await assert.rejects(change("demo/missing"))
+    const change = async model => rpc.save({sessionID:"ses_test", changes: { [role]: model }, expected: await rpc.state({ sessionID: "ses_test" })})
+    assert.match((await change("demo/org/test#max")).error, /Unsupported/)
+    assert.match((await change("demo/missing")).error, /unavailable/)
     await change("demo/org/test#high")
     assert.ok((await read(role)).includes('model: "demo/org/test#high"'))
     if (role === "coordinator") assert.ok((await read("Execution")).includes("demo/org/test#high"))
@@ -61,7 +61,21 @@ test("save, validate, sync alias and restore Markdown", async t => {
   }
 })
 
-test("Desktop can select a model, change valid effort, and drop unsupported effort", async t => {
+test("validate the entire draft before writing and reject stale edits", async t => {
+  const { rpc, read } = await setup(t)
+  const sessionID = "ses_test"
+  const expected = await rpc.state({ sessionID })
+  const before = await read("edit")
+  const save = changes => rpc.save({ sessionID, expected, changes, direct: true })
+  assert.ok((await save({ edit: "demo/plain", research: "demo/plain#invalid" })).error)
+  assert.equal(await read("edit"), before)
+  assert.equal((await rpc.state({sessionID})).direct, false)
+  assert.equal((await save({ edit: "demo/plain", general: "demo/org/test#high" })).direct, true)
+  assert.ok((await rpc.save({ sessionID, expected, changes: { edit: "demo/org/test" } })).error)
+  assert.match(await read("edit"), /demo\/plain/)
+})
+
+test("Desktop stages model, effort, reset and direct mode until Save; Abort discards them", async t => {
   const { rpc, read } = await setup(t)
   const jobs = []
   let panel, popup, query = "", visible = false
@@ -110,13 +124,29 @@ test("Desktop can select a model, change valid effort, and drop unsupported effo
   await press("model-general")
   assert.equal(find("level-max"), undefined)
   await press("level-high")
+  assert.doesNotMatch(await read("general"), /^model:/m)
+  await press("direct")
+  assert.equal((await rpc.state({ sessionID: "ses_gui" })).direct, false)
+  await press("abort")
+  assert.equal(find("save"), undefined)
+  assert.doesNotMatch(await read("general"), /^model:/m)
+  await press("model-general")
+  await press("demo/org/test")
+  await press("model-general")
+  await press("level-high")
+  await press("direct")
+  await press("save")
+  assert.equal((await rpc.state({ sessionID: "ses_gui" })).direct, true)
   assert.match(await read("general"), /org\/test#high/)
   await press("model-general")
   await press("demo/plain")
   await press("model-general")
   assert.equal(find("level-high"), undefined)
   await press("demo/plain")
+  await press("save")
   assert.match(await read("general"), /"demo\/plain"/)
   await press("reset-general")
+  assert.match(await read("general"), /"demo\/plain"/)
+  await press("save")
   assert.doesNotMatch(await read("general"), /^model:/m)
 })

@@ -10,6 +10,8 @@ OpenMaxx pairs a set of Markdown agents with an OpenCode Desktop sidebar. You ca
 
 Open **OpenMaxx** in the sidebar or run **OpenMaxx: Agent models** from the command palette.
 
+Changes stay in a draft for the selected session in this window. A dot marks each edited role. **Save** applies the whole draft, including resets and the orchestration switch. **Abort** discards it. Switching sessions keeps each draft separate until you close the window. Favorites and recent choices are picker preferences and update immediately.
+
 | Control | What changes | Scope |
 |---|---|---|
 | **Orchestration** | Off removes the delegation tools from subsequent model calls. Turn it back on to restore the workflow. | Current session |
@@ -18,7 +20,7 @@ Open **OpenMaxx** in the sidebar or run **OpenMaxx: Agent models** from the comm
 | **Reset** | Restore the model in use before the first sidebar change. | One role |
 | **Refresh** | Read the agent files and model catalog again. | Current panel |
 
-For example, open **Research worker**, search for `savant`, choose **SubQ Savant 1.5**, and select **low**. The plugin writes `model: "subq/subq-savant-1.5#low"` in `agents/research-worker.md`. Switching models keeps the previous level only if the new model offers it.
+For example, open **Research worker**, search for `savant`, choose **SubQ Savant 1.5**, select **low**, then click **Save**. The plugin writes `model: "subq/subq-savant-1.5#low"` in `agents/research-worker.md` and reloads the agent registry. The prompt body and shared `AGENTS.md` stay intact. Switching models keeps the previous level only if the new model offers it.
 
 Turning off orchestration leaves running children alone. It does not change model assignments or turn off delegation in other sessions.
 
