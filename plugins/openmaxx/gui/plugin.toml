@@ -1,0 +1,13 @@
+id = "openmaxx"
+name = "OpenMaxx"
+version = "1.0.0"
+contract = "1.22"
+entry = "init.js"
+description = "Choose agent models and turn delegation on or off for the active session."
+capabilities = ["server-rpc"]
+
+[[stores]]
+name = "favorites"
+
+[[stores]]
+name = "recent"

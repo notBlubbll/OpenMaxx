@@ -1,120 +1,100 @@
-# OpenMaxx — multi-model subagent setup for OpenCode
+# OpenMaxx
 
-Routes each kind of work to the cheapest model that can do it well: paid
-models orchestrate, free-tier models search and edit (default model for
-unspecified agents: `camelai/auto#max`). The primary agent never touches
-code — it forwards every task to `process`; research fans out through
-detective, implementation flows through Execution, and every finding lands
-on disk via a deterministic tool.
+**Choose a model for each OpenCode agent. Switch delegation off for a single conversation.**
 
-Detective:
+[Install](#install) · [Desktop controls](#desktop-controls) · [Agent defaults](#agent-defaults) · [Troubleshooting](#troubleshooting)
 
-<img width="290" height="108" alt="image" src="https://github.com/user-attachments/assets/6422c671-440c-4a8a-88b0-3a79b0efcac3" />
+OpenMaxx pairs a set of Markdown agents with an OpenCode Desktop sidebar. You can put a larger model in charge of planning, run focused lookups in parallel on a smaller model, and choose a separate model for edits. Each research report includes source locations so you can check what led to a change.
 
-Researching:
+## Desktop controls
 
-<img width="377" height="160" alt="image" src="https://github.com/user-attachments/assets/213e28da-c8ea-4a07-bd7e-42adc7d8fcd8" />
+Open **OpenMaxx** in the sidebar or run **OpenMaxx: Agent models** from the command palette.
 
-Editing:
+| Control | What changes | Scope |
+|---|---|---|
+| **Orchestration** | Off removes the delegation tools from subsequent model calls. Turn it back on to restore the workflow. | Current session |
+| **Model picker** | Search by name, ID or provider. Star a model to pin it above recent choices. | Future uses of that role |
+| **Reasoning bar** | Open the same picker and choose a level along the bottom. Click the active level again for the provider default. | Future uses of that role |
+| **Reset** | Restore the model in use before the first sidebar change. | One role |
+| **Refresh** | Read the agent files and model catalog again. | Current panel |
 
-<img width="298" height="107" alt="image" src="https://github.com/user-attachments/assets/4485f9ec-571a-4c5f-821a-149fa089a3eb" />
+For example, open **Research worker**, search for `savant`, choose **SubQ Savant 1.5**, and select **low**. The plugin writes `model: "subq/subq-savant-1.5#low"` in `agents/research-worker.md`. Switching models keeps the previous level only if the new model offers it.
 
-## Quick start
+Turning off orchestration leaves running children alone. It does not change model assignments or turn off delegation in other sessions.
 
-1. Add API keys in `opencode.json`: `agnes-research` + `agnes-execute`
-   (https://apihub.agnes-ai.com/v1, separate keys for reads vs writes),
-   `hypercharm` (https://hyper.charm.land/v1), `tinyproxy`.
-2. Copy this repo over `%USERPROFILE%\.config\opencode\` (Windows).
-3. Requires OpenCode V2 (`subagent` tool). Restart opencode after any change.
+## How a task moves through OpenMaxx
 
-## Routing
-
-| Role | Model |
-|---|---|
-| default (unspecified agents) | camelai/auto#max |
-| process (primary orchestrator) | hypercharm/deepseek-v4-pro-0813#high |
-| detective (research orchestrator) | hypercharm/glm-5.3-flash#high |
-| Execution (implementation orchestrator) | hypercharm/deepseek-v4.1-flash#high |
-| title (session titles) | hypercharm/gemma-4-26b-a4b-it |
-| edit (code edits + builds) | opencode/longcat-2.5-preview-free |
-| research (small lookups / fallback) | tinyproxy/mimo-v2.6-flash-free |
-| research-worker (parallel lookups) | tinyproxy/mimo-v2.6-flash-free |
-| explore (nested lookups) | tinyproxy/meta/muse-spark-1.3-contributor |
-| findings saving | write_findings tool (local, zero cost) |
-
-```
-Primary                                  forwards the parsed payload to process
-  └── process (hypercharm/deepseek-v4-pro-0813#high)   sole orchestrator: only it spawns detective + Execution
-      ├── detective (hypercharm/glm-5.3-flash#high)   research orchestrator
-      │   └── research-worker (tinyproxy/mimo-v2.6-flash-free)   parallel lookups
-      └── Execution (hypercharm/deepseek-v4.1-flash#high)   plans + delegates, cannot edit/shell
-          ├── edit (opencode/longcat-2.5-preview-free)   applies edits + builds
-          │   └── explore (tinyproxy/meta/muse-spark-1.3-contributor)   nested lookups inside edit
-          └── research (tinyproxy/mimo-v2.6-flash-free)   small lookups + fallback gaps
+```mermaid
+flowchart TD
+    A[Primary session] -->|Direct mode or simple question| B[Answer directly]
+    A -->|Delegate| P[Process]
+    P --> D[Detective]
+    D --> W[Research workers]
+    W -->|Source excerpts and locations| D
+    D -->|Findings| P
+    P -->|Implementation needed| C[Coordinator]
+    C --> R[Research a missing detail]
+    C --> E[Edit and verify]
+    E -->|Changes and tests| C
+    C -->|Results| P
 ```
 
-Rules that matter: primary never spawns `edit` or `detective` and never
-researches itself — its only spawn is `process`. `process` is the sole spawner
-of `detective` and `Execution`; `Execution` can't edit — it fans out `edit` and
-may spawn `research`; `edit` may spawn `explore`. Workers save findings
-to `.opencode-findings/` and return path + one-line summary.
+Independent edits can run together. Changes to the same file stay with one editor. Research and edit reports live under `.opencode-findings/` in the working directory. The primary session can answer a read-only request without starting an edit.
 
-## Proxies (all inline, no extra processes)
+## Agent defaults
 
-- `tinyproxy` (:17300) forwards HyperCharm AND tinyproxy-provider traffic (loopback providers point at 127.0.0.1:17300/v1; `camelai`, `qwenapi` and `airouter` call upstream directly), `agnes-proxy` (:8090)
-  rotates Agnes keys. Both forward the Bearer header and route through Sleev
-  when its gateway is up, direct otherwise.
-- `sleev-gateway` plugin manages the Sleev gateway (:17321, compresses
-  history to save tokens). Quirk: the gateway strips leading `/v1` from the
-  request path, so `sleeve-base-url` must include `/v1`.
+| Agent | Provider | Model | Reasoning |
+|---|---|---|---|
+| [Process](agents/process.md) | Coralbricks | GLM 5.4 AV | max |
+| [Detective](agents/detective.md) | Coralbricks | Qwen4 35B A3B AV | max |
+| [Coordinator](agents/coordinator.md) | Coralbricks | DeepSeek V4.1 Flash AV | high |
+| [Research](agents/research.md) | SubQ | Savant 1.5 | high |
+| [Research worker](agents/research-worker.md) | SubQ | Savant 1.5 | low |
+| [Edit](agents/edit.md) | SubQ | Savant 1.5 | high |
+| [General](agents/general.md) | Parent session | Inherited, e.g. GPT-6.3 Astra | Inherited |
+| [Explore](agents/explore.md) | Parent session | Inherited | Inherited |
+| [Title](agents/title.md) | Coralbricks | DeepSeek V4.1 Flash AV | Provider default |
 
-## Layout
+AV means *Abliterated Value*. `Execution` is the legacy name for `coordinator`; the sidebar updates both files together.
 
-```
-~/.config/opencode/
-├── AGENTS.md            # global instructions (snapshot may lag; the LIVE ~/.config/opencode/AGENTS.md is authoritative)
-├── opencode.json        # providers, agents, permissions, MCP servers
-├── cli.json             # CLI metadata
-├── package.json         # tooling metadata
-├── agents/              # process, Execution, research, research-worker, detective, edit, explore, title
-├── plugins/            # dir plugins: tinyproxy, mimocode, muse, agnes-proxy, edit-tool-fix, sleev-gateway, mind-automation, grep-fix, rg-fix, task-args-fixer; loose modules: agnes-bridge.js, k2-reasoning-proxy.js, mimo-bridge.js, sse-toolcall-fix.js, zen-bridge.js, zen-responses.js
-├── mcp/                 # findings-mcp.cjs (write_findings MCP server, reaches subagents)
-├── tools/              # edit-ops.js (batch edits), write.js (schema-safe write)
-├── skills/mind-management/ # memory protocol skill
-└── instructions/       # AGENTS.md + mind-memory-protocol.md + opencode-v1-v2-setup.md
-```
+## Install
 
-Plugin fixes worth knowing: `edit-tool-fix` fuzzy-matches oldString
-(whitespace/line-endings); `rg-fix` normalizes Windows globs to forward
-slashes and promotes bare `rg --files path/**` to `--glob`; `grep-fix`
-validates regex balance. `sse-toolcall-fix.js` repairs SSE tool-call framing
-shared by tinyproxy/agnes-proxy; `zen-responses.js` normalizes Zen-style responses.
-Findings also exist as MCP tool `findings_write_findings` because plugin tools don't propagate to subagents.
+Use OpenCode V2 with Desktop plugin support and Node.js. Back up your global OpenCode configuration first. The default directory is `~/.config/opencode` (`%USERPROFILE%\.config\opencode` on Windows).
 
-## Verify
+> [!IMPORTANT]
+> The repository's full `opencode.json` is a historical configuration example. It includes machine-specific paths, provider placeholders and broad permissions. **Merge only the settings you need.** Keep your existing permissions and credentials.
 
-```powershell
-opencode agent list
-Select-String "$env:USERPROFILE\.local\share\opencode\log\opencode.log" -Pattern 'message=stream' |
-  Select-String 'agent=edit'
-# expect: providerID=opencode modelID=longcat-2.5-preview-free
+1. Copy the [agent files](agents/) into the global `agents/` directory. Merge the **OpenMaxx delegation** section of [AGENTS.md](AGENTS.md) into your global `AGENTS.md`. Remove duplicate JSON definitions for these roles and old instructions that force one model on every child.
+2. Connect SubQ and your primary provider in OpenCode. For the supplied Coralbricks IDs, set up [coralbricks-proxy](https://github.com/notBlubbll/coralbricks-proxy) on `127.0.0.1:17332` and merge `provider.coralbricks` from the example. Alternatively, select models you already have access to.
+3. Copy [plugins/openmaxx](plugins/openmaxx/) into your global `plugins/` directory and [findings-mcp.cjs](mcp/findings-mcp.cjs) into `mcp/`. Merge these entries into your configuration, replacing the example paths with absolute paths on the machine running OpenCode:
+
+```json
+{
+  "plugins": ["C:/Users/YOU/.config/opencode/plugins/openmaxx"],
+  "experimental": { "subagent_depth": 4 },
+  "mcp": {
+    "servers": {
+      "write": {
+        "type": "local",
+        "command": ["node", "C:/Users/YOU/.config/opencode/mcp/findings-mcp.cjs"],
+        "codemode": false
+      }
+    }
+  }
+}
 ```
 
-Child (subagent) session titles come VERBATIM from the spawn call's `description` at creation time — there is no auto-retitle, and resume calls never retitle. Always prefix `description` with the type tag so the session tree stays scannable; never tag the primary session itself:
+4. Run `/reload`, open a session and check the sidebar. Try **“Trace where the app loads its configuration. Include file and line references. Make no changes.”** Compare the session tree with orchestration on and off.
 
-- `[✏️Edit]` — edit
-- `[🤖Coordinate]` — Execution
-- `[🔎Research]` — research
-- `[🕵🏼‍♂️Detective]` — detective
-- `[🔎Explore]` — explore
-- `[🤖General]` — general
+## Troubleshooting
 
-If a spawn went out untagged, fix it retroactively with `tools.opencode.session_rename({ sessionID, title })` — include the real emoji in the title string.
+- **A model is missing:** check the provider connection, then refresh. The picker lists enabled chat models.
+- **No reasoning bar:** select a model first. Models without advertised variants have no explicit level to select.
+- **A selection appears stale:** check the `model:` line in `agents/<role>.md`, run `/reload`, and start a fresh child. Project configuration and explicit spawn overrides can change the effective model.
+- **The sidebar cannot connect:** confirm the server and GUI files come from the same plugin version. The GUI uses OpenCode's `server-rpc` capability.
 
-## Data note
+### Development
 
-Free-tier routing (research, research-worker, explore) runs through the
-`tinyproxy` provider; orchestration runs on HyperCharm, edits on the `opencode` provider — review their terms for
-training-data policies. Mind MCP memory is optional and off by default.
+Run `node --test tests/openmaxx.test.mjs` from the repository root. The tests use temporary agent files and a simulated Desktop host. No provider credentials are needed.
 
-> **NOTE:** This mirror is a sanitized snapshot: all API keys and Authorization headers are REDACTED placeholders (opencode.json apiKey fields — camelai, hypercharm, tinyproxy included — and plugins/agnes-proxy AGNES_KEYS). No real key values appear anywhere in this repo. Model routing per the live setup: default `camelai/auto#max`; orchestration and titles on HyperCharm; research/explore on the `tinyproxy` provider. Restore real values from ~/.config/opencode when deploying.
+The [server plugin](plugins/openmaxx/index.js) handles file changes and session controls. The [Desktop panel](plugins/openmaxx/gui/init.js) reads the active model catalog. [OpenCode's agent documentation](https://opencode.ai/docs/agents/) explains Markdown frontmatter and inheritance.

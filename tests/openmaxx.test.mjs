@@ -1,0 +1,122 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+import { cp, mkdtemp, readFile, rm } from "node:fs/promises"
+import { join } from "node:path"
+import { tmpdir } from "node:os"
+import vm from "node:vm"
+import plugin from "../plugins/openmaxx/index.js"
+
+const catalog = [
+  { providerID: "demo", id: "org/test", name: "Test", variants: [{ id: "high" }, { id: "low" }] },
+  { providerID: "demo", id: "plain", name: "Plain" },
+]
+async function setup(t) {
+  const dir = await mkdtemp(join(tmpdir(), "openmaxx-"))
+  const previous = process.env.OPENCODE_CONFIG_DIR
+  process.env.OPENCODE_CONFIG_DIR = dir
+  t.after(async () => {
+    if (previous === undefined) delete process.env.OPENCODE_CONFIG_DIR
+    else process.env.OPENCODE_CONFIG_DIR = previous
+    await rm(dir, { recursive: true, force: true })
+  })
+  await cp(new URL("../agents", import.meta.url), join(dir, "agents"), { recursive: true })
+  const hooks = {}, store = new Map()
+  const register = { hook: (key, fn) => { hooks[key] = fn } }
+  let rpc
+  await plugin.setup({
+    storage: { get: k => store.get(k), set: (k,v) => store.set(k,v), remove: k => store.delete(k) },
+    model: { list: () => ({ data: catalog }) }, agent: { reload() {}, transform() {} }, session: register, tool: register,
+    rpc: { register: (_, methods) => { rpc = methods } },
+  })
+  return { hooks, rpc, read: role => readFile(join(dir, `agents/${role}.md`), "utf8") }
+}
+
+test("direct mode is isolated and reversible", async t => {
+  const { hooks, rpc } = await setup(t)
+  const sessionID = "ses_one"
+  await rpc.change({ sessionID, direct: true })
+  const event = id => ({ sessionID: id, system: [], tools: { subagent: {}, task: {}, read: {} } })
+  const a = event(sessionID), b = event("ses_other")
+  await hooks.context(a)
+  await hooks.context(b)
+  assert.deepEqual(Object.keys(a.tools), ["read"])
+  assert.ok(b.tools.subagent)
+  await assert.rejects(hooks["execute.before"]({ sessionID, tool: "subagent" }))
+  await rpc.change({ sessionID, direct: false })
+  assert.equal((await rpc.state({ sessionID })).direct, false)
+})
+
+test("save, validate, sync alias and restore Markdown", async t => {
+  const { read, rpc } = await setup(t)
+  for (const role of ["process", "general", "coordinator", "title"]) {
+    const before = await read(role)
+    const change = model => rpc.change({sessionID:"ses_test", role, model})
+    await assert.rejects(change("demo/org/test#max"))
+    await assert.rejects(change("demo/missing"))
+    await change("demo/org/test#high")
+    assert.ok((await read(role)).includes('model: "demo/org/test#high"'))
+    if (role === "coordinator") assert.ok((await read("Execution")).includes("demo/org/test#high"))
+    await change("")
+    assert.equal(await read(role), before)
+  }
+})
+
+test("Desktop can select a model, change valid effort, and drop unsupported effort", async t => {
+  const { rpc, read } = await setup(t)
+  const jobs = []
+  let panel, popup, query = "", visible = false
+  const editor = { SetText: s => { query = s }, Version: () => query, Text: () => query }
+  const ui = new Proxy({}, { get: (_, kind) => (props, children) => {
+    if (kind === "text" && children.weight !== undefined) assert.ok(["medium", "regular"].includes(children.weight))
+    return { props, children }
+  } })
+  const services = {
+    Popover: { Open() { visible = true }, Close() { visible = false } },
+    Store: { Value: (_, value) => ({ Get: () => value, Set: v => { value = v } }) },
+    Sessions: { Routed: () => ({ id: "ses_gui" }), RoutedChanged: { Connect() {} } },
+    Server: {
+      RpcAsync: async (_, name, input) => ({ ok: true, json: { output: await rpc[name](input) } }),
+      RequestAsync: async (_, path) => ({ ok: true, json: { data: path === "/api/model" ? catalog : [] } }),
+    },
+  }
+  const ctx = {
+    GetService: name => services[name], CreateEditor: () => editor, CreateSignal: () => ({ Fire() {}, Version: () => 1 }),
+    AddSlot() {}, AddCommand() {}, AddPanel: p => { panel = p }, AddPopover: p => { popup = p },
+  }
+  vm.runInNewContext(await readFile(new URL("../plugins/openmaxx/gui/init.js", import.meta.url), "utf8"), {
+    module: {}, require: id => id === "@opencode/ui" ? ui : { defineWindow: fn => fn(ctx) },
+    task: { spawn: fn => jobs.push(fn()) },
+  })
+  function find(key) {
+    const stack = [(visible ? popup : panel).render({ Memo: (_, __, fn) => fn(), Handler: fn => fn })]
+    while (stack.length) {
+      const item = stack.pop()
+      if (!item) continue
+      if (item.props.renderRow) for (let i=0; i<item.props.count; i++) stack.push(item.props.renderRow(i))
+      if (item.props.key === key) return item.props
+      if (Array.isArray(item.children)) stack.push(...item.children)
+    }
+  }
+  async function press(key) {
+    assert.ok(find(key), key)
+    find(key).onPress()
+    await Promise.all(jobs)
+  }
+  await Promise.all(jobs)
+  await press("model-general")
+  editor.SetText("demo test")
+  assert.equal(find("demo/plain"), undefined)
+  await press("demo/org/test")
+  await press("model-general")
+  assert.equal(find("level-max"), undefined)
+  await press("level-high")
+  assert.match(await read("general"), /org\/test#high/)
+  await press("model-general")
+  await press("demo/plain")
+  await press("model-general")
+  assert.equal(find("level-high"), undefined)
+  await press("demo/plain")
+  assert.match(await read("general"), /"demo\/plain"/)
+  await press("reset-general")
+  assert.doesNotMatch(await read("general"), /^model:/m)
+})

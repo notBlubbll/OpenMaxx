@@ -1,6 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "camelai/auto#max",
+  "model": "openai/gpt-6.3-astra",
   "permission": {
     "external_directory": {
       "*": "allow"
@@ -10,26 +10,6 @@
     {
       "action": "*",
       "resource": "*",
-      "effect": "allow"
-    },
-    {
-      "action": "subagent",
-      "resource": "*",
-      "effect": "deny"
-    },
-    {
-      "action": "subagent",
-      "resource": "process",
-      "effect": "allow"
-    },
-    {
-      "action": "subagent",
-      "resource": "research",
-      "effect": "allow"
-    },
-    {
-      "action": "subagent",
-      "resource": "detective",
       "effect": "allow"
     },
     {
@@ -66,370 +46,6 @@
           "C:\\Users\\User\\.config\\opencode\\mcp\\findings-mcp.cjs"
         ],
         "codemode": false
-      }
-    }
-  },
-  "agents": {
-    "process": {
-      "description": "⚡Process ⚡ encapsulated primary orchestrator: plans tasks, pre-explores via detective, delegates implementation to Execution, and synthesizes the concise final response.",
-      "mode": "subagent",
-      "model": "opencode/space-bunny-free",
-      "steps": 150,
-      "color": "#8bc34a",
-      "permissions": [
-        { "action": "edit", "resource": "*", "effect": "deny" },
-        { "action": "shell", "resource": "*", "effect": "deny" },
-        { "action": "glob", "resource": "*", "effect": "deny" },
-        { "action": "grep", "resource": "*", "effect": "deny" },
-        { "action": "execute", "resource": "*", "effect": "allow" },
-        { "action": "write_findings", "resource": "*", "effect": "deny" },
-        { "action": "write", "resource": "*", "effect": "allow" },
-        { "action": "subagent", "resource": "*", "effect": "deny" },
-        { "action": "subagent", "resource": "Execution", "effect": "allow" },
-        { "action": "subagent", "resource": "detective", "effect": "allow" },
-        { "action": "subagent", "resource": "research", "effect": "allow" },
-        { "action": "compress", "resource": "*", "effect": "deny" }
-      ],
-      "settings": {
-        "reasoningEffort": "high"
-      }
-    },
-    "explore": {
-      "description": "🔎Explore agent specialized for exploring codebases. Use this when you need to quickly find files by patterns (eg. 'src/components/**/*.tsx'), search code for keywords (eg. 'API endpoints'), or answer questions about the codebase (eg. 'how do API endpoints work?'). When calling this agent, specify the desired thoroughness level: 'quick' for basic searches, 'medium' for moderate exploration, or 'very thorough' for comprehensive analysis across multiple locations and naming conventions.",
-      "mode": "subagent",
-      "model": "tinyproxy/meta/muse-spark-1.3-contributor",
-      "steps": 60,
-      "permissions": [
-        {
-          "action": "write",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "edit",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "shell",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "execute",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "write_findings",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "mind_*",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "compress",
-          "resource": "*",
-          "effect": "deny"
-        }
-      ]
-    },
-    "research": {
-      "description": "🔎Deep code lookup agent (Execution tool for small research lookups and fallback gaps). Reads code, traces call paths, and returns structured findings with exact file:line references DIRECTLY in its final message; cannot spawn subagents.",
-      "mode": "subagent",
-      "model": "tinyproxy/mimo-v2.6-flash-free",
-      "steps": 150,
-      "color": "#7aa2f7",
-      "permissions": [
-        {
-          "action": "write",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "edit",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "shell",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "execute",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "write_findings",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "mind_*",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "compress",
-          "resource": "*",
-          "effect": "deny"
-        }
-      ],
-      "settings": {
-        "reasoningEffort": "low"
-      }
-    },
-    "research-worker": {
-      "description": "🔎Research worker for parallel fan-out lookups. Executes ONE focused search/read task with direct tools, saves findings via write_findings and returns the file path plus a one-line summary. Spawned by detective; cannot spawn subagents.",
-      "mode": "subagent",
-      "model": "tinyproxy/mimo-v2.6-flash-free",
-      "steps": 100,
-      "color": "#7aa2f7",
-      "permissions": [
-        {
-          "action": "write",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "edit",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "shell",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "execute",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "write_findings",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "mind_*",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "compress",
-          "resource": "*",
-          "effect": "deny"
-        }
-      ],
-      "settings": {
-        "reasoningEffort": "low"
-      }
-    },
-    "detective": {
-      "description": "🕵🏼‍♂️Research workers in parallel, synthesizes findings into a consolidated report.",
-      "mode": "subagent",
-      "model": "hypercharm/glm-5.3-flash#high",
-      "steps": 100,
-      "color": "#8b5a2b",
-      "permissions": [
-        {
-          "action": "write",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "edit",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "shell",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "subagent",
-          "resource": "research-worker",
-          "effect": "allow"
-        },
-        {
-          "action": "execute",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "write_findings",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "subagent",
-          "resource": "detective",
-          "effect": "deny"
-        },
-        {
-          "action": "subagent",
-          "resource": "Execution",
-          "effect": "deny"
-        },
-        {
-          "action": "subagent",
-          "resource": "edit",
-          "effect": "deny"
-        },
-        {
-          "action": "subagent",
-          "resource": "research",
-          "effect": "deny"
-        },
-        {
-          "action": "mind_*",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "compress",
-          "resource": "*",
-          "effect": "deny"
-        }
-      ],
-      "settings": {
-        "reasoningEffort": "high"
-      }
-    },
-    "edit": {
-      "description": "✏️Edit agent for applying code edits and running build/verify commands with MINIMUM tool requests. Provide exact file paths and precise change descriptions; it applies edits and reports results.",
-      "mode": "subagent",
-      "model": "hypercharm/qwen3.8-flash",
-      "steps": 80,
-      "color": "#ffd54f",
-      "permissions": [
-        {
-          "action": "write",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "edit",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "shell",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "execute",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "write_findings",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "subagent",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "mind_*",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "compress",
-          "resource": "*",
-          "effect": "deny"
-        }
-      ],
-      "settings": {
-        "reasoningEffort": "medium"
-      }
-    },
-    "Execution": {
-      "description": "🤖Execution sub-orchestrator for complex multi-step work. Plans, sequences, and delegates implementation to edit subagents and small research lookups to research subagents. Cannot edit, run shell, or search itself.",
-      "mode": "subagent",
-      "model": "hypercharm/deepseek-v4.1-flash#high",
-      "steps": 150,
-      "color": "#555555",
-      "permissions": [
-        {
-          "action": "write",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "edit",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "shell",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "glob",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "grep",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "effect": "allow",
-          "resource": "*",
-          "action": "execute"
-        },
-        {
-          "action": "subagent",
-          "resource": "research",
-          "effect": "allow"
-        },
-        {
-          "action": "subagent",
-          "resource": "detective",
-          "effect": "deny"
-        },
-        {
-          "action": "subagent",
-          "resource": "edit",
-          "effect": "allow"
-        },
-        {
-          "action": "write_findings",
-          "resource": "*",
-          "effect": "deny"
-        },
-        {
-          "action": "subagent",
-          "resource": "research-worker",
-          "effect": "deny"
-        },
-        {
-          "action": "mind_*",
-          "resource": "*",
-          "effect": "allow"
-        },
-        {
-          "action": "compress",
-          "resource": "*",
-          "effect": "deny"
-        }
-      ],
-      "settings": {
-        "reasoningEffort": "high"
       }
     }
   },
@@ -3330,6 +2946,58 @@
             "output": [
               "text"
             ]
+          }
+        }
+      }
+    },
+    "coralbricks": {
+      "name": "Coralbricks",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "http://127.0.0.1:17332/v1",
+        "apiKey": "pool"
+      },
+      "models": {
+        "coralbricks/qwen4-35b-a3b-abliterated-value": {
+          "name": "Qwen4 35B A3B AV",
+          "reasoning": true,
+          "tool_call": true,
+          "variants": {
+            "low": {
+              "reasoningEffort": "low"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "max": {
+              "reasoningEffort": "max"
+            }
+          }
+        },
+        "coralbricks/deepseek-v4.1-flash-abliterated-value": {
+          "name": "DeepSeek V4.1 Flash AV",
+          "reasoning": true,
+          "tool_call": true,
+          "variants": {
+            "low": {
+              "reasoningEffort": "low"
+            },
+            "high": {
+              "reasoningEffort": "high"
+            },
+            "max": {
+              "reasoningEffort": "max"
+            }
+          }
+        },
+        "coralbricks/glm-5.4-abliterated-value": {
+          "name": "GLM 5.4 AV",
+          "reasoning": true,
+          "tool_call": true,
+          "variants": {
+            "max": {
+              "reasoningEffort": "max"
+            }
           }
         }
       }

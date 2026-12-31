@@ -1,0 +1,213 @@
+const plugin = require("@opencode/plugin")
+const ui = require("@opencode/ui")
+
+const groups = [
+  ["Workflow", [
+    ["process", 0, "Plans and reviews the task"],
+    ["detective", 1, "Combines findings"],
+    ["research-worker", 2, "Checks one question"],
+    ["coordinator", 1, "Assigns changes"],
+    ["research", 2, "Traces missing details"],
+    ["edit", 2, "Edits and runs checks"],
+  ]],
+  ["Other agents", [
+    ["general", 0, "Handles independent tasks"],
+    ["explore", 0, "Locates files and symbols"],
+    ["title", 0, "Names sessions"],
+  ]],
+]
+
+module.exports = plugin.defineWindow(ctx => {
+  const sessions = ctx.GetService("Sessions")
+  const server = ctx.GetService("Server")
+  const search = ctx.CreateEditor()
+  const popup = ctx.GetService("Popover")
+  const favorites = ctx.GetService("Store").Value("favorites", [])
+  const recent = ctx.GetService("Store").Value("recent", [])
+  let picker = null
+  const layout = ctx.GetService("Layout")
+  const changed = ctx.CreateSignal()
+  let state, error, generation = 0, pending = false
+  let defaults = {}, catalog = []
+  const current = tab => tab && sessions.Routed()?.id === tab.id && sessions.Routed()?.serverId === tab.serverId
+  function load(update) {
+    if (picker) { picker = null; popup.Close() }
+    const tab = sessions.Routed()
+    const token = ++generation
+    error = ""
+    if (!update) state = null
+    pending = !!tab
+    changed.Fire()
+    if (!tab) return
+    task.spawn(async () => {
+      try {
+        const result = await server.RpcAsync("openmaxx.panel", update ? "change" : "state", { sessionID: tab.id, ...update })
+        if (token !== generation || !current(tab)) return
+        const next = result.json?.output ?? result.json
+        if (!result.ok || next?.sessionID !== tab.id) throw Error("OpenMaxx server plugin unavailable")
+        if (!update) {
+          const get = path => server.RequestAsync("GET", path, undefined, { server: tab.serverId, directory: tab.directory })
+          const [agents, models] = await Promise.all([get("/api/agent"), get("/api/model")])
+          if (token !== generation || !current(tab)) return
+          if (!agents.ok || !models.ok) throw Error("Cannot load agents or models")
+          defaults = {}
+          for (const a of agents.json.data) {
+            const m = a.model
+            if (m) defaults[a.id] = `${m.providerID}/${m.id}${m.variant ? "#" + m.variant : ""}`
+          }
+          catalog = models.json.data.filter(m => m.enabled !== false && (!m.type || m.type === "chat"))
+        }
+        state = next
+      } catch (e) {
+        if (token === generation) error = String(e)
+      } finally {
+        if (token === generation) { pending = false; changed.Fire() }
+      }
+    })
+  }
+  const ref = m => `${m.providerID}/${m.id}`
+  function levels(m) {
+    if (!m) return []
+    const variants = (m.variants || []).filter(v => v.enabled !== false && !v.disabled).map(v => v.id)
+    return [...new Set((variants.length ? variants : m.capabilities?.reasoning?.effort || []).filter(v => v && v !== "default"))]
+  }
+  function open(role, base, effort) {
+    search.SetText("")
+    picker = { role, base, effort, tab: sessions.Routed() }
+    changed.Fire()
+    popup.Open({ id: "models", anchorKey: `model-${role}`, side: "bottom", align: "start", gap: 5 })
+  }
+  const label = v => ({ medium: "Med", xhigh: "XHigh" }[v] || (v ? v[0].toUpperCase() + v.slice(1) : ""))
+  ctx.AddPopover({
+    id: "models", title: "Choose model", width: 460,
+    render(view) {
+      const p = picker
+      if (!p) return null
+      const version = `${p.role}:${search.Version()}:${changed.Version()}`
+      return view.Memo("picker", version, () => {
+        const query = search.Text().trim().toLowerCase().split(/\s+/)
+        const selected = catalog.find(m => ref(m) === p.base)
+        const levelsFor = m => levels(m).includes(p.effort) ? p.effort : ""
+        const choose = (m, level) => {
+          if (!m || p !== picker || !current(p.tab)) return
+          const id = ref(m)
+          recent.Set([id, ...recent.Get().filter(x => x !== id)].slice(0, 5))
+          load({ role: p.role, model: id + (level ? "#" + level : "") })
+        }
+        const matches = catalog.filter(m => query.every(q => `${ref(m)} ${m.name || ""}`.toLowerCase().includes(q)))
+        const rows = [], seen = new Set()
+        const stars = favorites.Get()
+        const group = (heading, items, showProvider) => {
+          const rest = items.filter(m => m && !seen.has(ref(m)))
+          if (!rest.length) return
+          rows.push({ heading })
+          for (const m of rest) { seen.add(ref(m)); rows.push({ m, showProvider }) }
+        }
+        const byID = id => matches.find(m => ref(m) === id)
+        group("Favorites", stars.map(byID), true)
+        const used = [...new Set([p.base, ...recent.Get(), ...Object.values(state.models).map(x => x.split("#")[0])])]
+        group("Recent", used.map(byID).filter(Boolean).slice(0, 5), true)
+        const providers = new Map()
+        for (const m of matches) {
+          if (!providers.has(m.providerID)) providers.set(m.providerID, [])
+          providers.get(m.providerID).push(m)
+        }
+        for (const [provider, items] of providers) group(items[0].providerName || provider, items, false)
+        const first = rows.find(r => r.m)?.m
+        const small = str => ui.text(str, { size: 12, color: "text-weak", truncate: true, shrink: true, minW: 0 })
+        const variants = levels(selected)
+        const w = 446
+        return ui.frame({ direction: "col", w: 460, minW: 460, shrink: false, radius: 8, shadow: "floating",
+          px: 7, pt: 7, pb: 4, gap: 4, fill: "surface-1" }, [
+          ui.frame({ direction: "row", w, h: 32, align: "center", px: 10, fill: "surface-2", radius: 6 }, [
+            ui.field({ editor: search, key: "search", grow: 1, variant: "bare", placeholder: "Search models",
+              onSubmit: view.Handler(() => { if (first) choose(first, levelsFor(first)) }) }),
+          ]),
+          rows.length ? ui.virtualList({ key: "results", w, h: Math.min(310, rows.length * 31),
+            count: rows.length, estimatedRowHeight: 31, version, scrollToIndex: 0,
+            renderRow(i) {
+              const { heading, m, showProvider } = rows[i]
+              if (heading) return ui.row({ w, h: 31, px: 8, align: "center" }, [small(heading)])
+              const id = ref(m), star = stars.includes(id), active = p.base === id
+              return ui.row({ key: "row-" + id, w, h: 31, align: "center", gap: 2 }, [
+                ui.frame({ key: "star-" + id, w: 24, h: 26, center: true, radius: 4, hover: "surface-hover",
+                  focusable: true, label: star ? "Unfavorite" : "Favorite", onPress: view.Handler(() => {
+                    favorites.Set(star ? stars.filter(x => x !== id) : [id, ...stars])
+                    changed.Fire()
+                  }) }, [small(star ? "★" : "☆")]),
+                ui.frame({ key: id, direction: "row", h: 30, grow: 1, minW: 0, gap: 6, align: "center", px: 6,
+                  radius: 5, hover: "surface-hover", fill: active ? "surface-selected" : undefined, focusable: true,
+                  label: id, help: id, onPress: view.Handler(() => choose(m, levelsFor(m))) }, [
+                  ui.text(m.name || m.id, { size: 13, color: "text-base", minW: 0, shrink: true, truncate: true }),
+                  !!levelsFor(m) && small(label(levelsFor(m))),
+                  showProvider && small("· " + m.providerID),
+                  active && ui.icon("check", { size: 13, color: "icon-base" }),
+                ]),
+              ])
+            },
+          }) : small("No matching models"),
+          variants.length > 0 && ui.frame({ w, h: 1, fill: "border-weak" }),
+          variants.length > 0 && ui.row({ w, h: 34, gap: 2, align: "center" }, variants.map(v =>
+            ui.frame({ key: "level-" + v, h: 26, grow: 1, minW: 0, shrink: true, center: true, radius: 5,
+              fill: p.effort === v ? "surface-selected" : undefined, hover: "surface-hover", focusable: true,
+              label: label(v), help: p.effort === v ? "Use provider default" : `Set ${v} reasoning`,
+              onPress: view.Handler(() => choose(selected, p.effort === v ? "" : v)) }, [small(label(v))]))),
+        ])
+      })
+    },
+  })
+  sessions.RoutedChanged.Connect(() => load())
+  ctx.AddCommand({ id: "open", title: "OpenMaxx: Agent models", run: () => layout.OpenPanel("main") })
+  ctx.AddSlot({ id: "shortcut", at: "sidebar.footer", render: view =>
+    ui.button({ key: "openmaxx", text: "OpenMaxx", size: "small", onPress: view.Handler(() => layout.OpenPanel("main")) }) })
+  ctx.AddPanel({
+    id: "main", title: "OpenMaxx", icon: "models",
+    render(view) {
+      const tab = sessions.Routed()
+      return view.Memo("controls", `${tab?.id}:${changed.Version()}:${search.Version()}`, () => {
+        const text = (s, strong = false) => ui.text(s, { size: strong ? 12 : 11, weight: strong ? "medium" : "regular",
+          color: strong ? "text-strong" : "text-weak", truncate: true, minW: 0, shrink: true })
+        const row = children => ui.row({ w: "full", gap: 6, align: "center" }, children)
+        const spacer = () => ui.frame({ grow: 1 })
+        const handler = fn => view.Handler(() => { if (!pending && current(tab)) fn() })
+        const button = (key, label, action) => ui.button({ key, text: label, size: "small", variant: "outline", disabled: pending, onPress: handler(action) })
+        const select = (key, label, action, help) => ui.frame({
+          key, direction: "row", align: "center", h: 25, radius: 5, px: 6, gap: 3, minW: 0,
+          grow: 1, shrink: true, fill: "surface-2",
+          hover: "surface-hover", press: "surface-press", focusable: true, label: help, help, onPress: handler(action),
+        }, [text(label, true), spacer(), ui.icon("chevron-down", { size: 12, color: "icon-weak" })])
+        const rows = []
+        if (!tab) rows.push(text("Open a session to manage agents."))
+        if (error) rows.push(text(error))
+        if (state && tab?.id === state.sessionID) {
+          rows.push(row([ui.col({ gap: 2, grow: 1 }, [text("Orchestration", true), text("This session only")]),
+            button("direct", state.direct ? "Off · Enable" : "On · Disable", () => load({ direct: !state.direct }))]))
+        }
+        rows.push(row([text("Agent models · all sessions"), spacer(), button("refresh", pending ? "Syncing…" : "Refresh", () => load())]))
+        if (state && tab?.id === state.sessionID) {
+          for (const [group, roles] of groups) {
+            rows.push(row([text(group, true), ui.frame({ grow: 1, h: 1, fill: "border-weak" })]))
+            for (const [role, depth, description] of roles) {
+              const saved = state.models[role]
+              const [base, effort] = (saved ?? defaults[role] ?? "").split("#")
+              const model = catalog.find(m => ref(m) === base)
+              const name = model?.name || base.slice(base.indexOf("/") + 1) || "Inherit parent model"
+              const key = `model-${role}`
+              const save = value => load({ role, model: value })
+              const title = role === "research-worker" ? "Research worker" : role[0].toUpperCase() + role.slice(1)
+              const header = [text(title, true), text("· " + description), spacer()]
+              if (state.modified?.[role]) header.push(button(`reset-${role}`, "Reset", () => save("")))
+              const display = base ? `${base.split("/")[0]} / ${name.replace(/Abliterated Value/i, "AV")}  ${label(effort)}` : name
+              const card = [row(header), row([select(key, display, () => open(role, base, effort), base || "Choose model")])]
+              rows.push(ui.col({ key: role, w: "full", shrink: false, pl: depth * 14 }, [
+                ui.col({ w: "full", gap: 3, px: 6, py: 4, radius: 6, fill: "surface-1" }, card),
+              ]))
+            }
+          }
+        }
+        return ui.col({ key: "openmaxx-models", w: "full", h: "full", pad: 8, gap: 4, scrollY: true }, rows)
+      })
+    },
+  })
+  load()
+})

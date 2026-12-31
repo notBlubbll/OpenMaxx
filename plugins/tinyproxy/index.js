@@ -1,44 +1,44 @@
-// tinyproxy/index.js â€” OpenCode V2 plugin: inline HTTP proxy for hyper.charm.land.
-// Uses native fetch (works fine â€” earlier failures were header bugs).
+// tinyproxy/index.js — OpenCode V2 plugin: inline HTTP proxy for hyper.charm.land.
+// Uses native fetch (works fine — earlier failures were header bugs).
 // Forwards Bearer auth. Routes through Sleev if gateway is up.
 // rev: stateful tool-call backfill (fix v3).
-// rev: multi-provider routing (v4) â€” provider table maps model IDs to
+// rev: multi-provider routing (v4) — provider table maps model IDs to
 //      upstreams; everything else keeps the hyper.charm.land / sleev path
 //      unchanged.
-// rev: full-chunk commit replay (v5) â€” pre-commit loop no longer drops the tail
+// rev: full-chunk commit replay (v5) — pre-commit loop no longer drops the tail
 //      of the commit chunk (batched SSE events after the first "data:" line).
-// rev: exact-model routing (v6) â€” provider models list resolves the route by
+// rev: exact-model routing (v6) — provider models list resolves the route by
 //      exact wire-model match, so opencode refs stay single-prefix
 //      ("provider/model"); prefix-routed IDs remain supported.
-// rev: provider traffic via sleev (v7) â€” routed providers ride the gateway when
+// rev: provider traffic via sleev (v7) — routed providers ride the gateway when
 //      it's up (dashboard visibility, per-request sleeve-base-url), with a
 //      direct-to-provider fallback on gateway down / final-attempt rescue.
-// rev: default-path direct rescue (v9) â€” the final pre-commit attempt goes
+// rev: default-path direct rescue (v9) — the final pre-commit attempt goes
 //      direct to hyper.charm.land when the gateway keeps failing, so a
 //      sleev-side outage/flake never takes down glm (or any default model).
-// rev: per-attempt init rebuild (v10) â€” fetch RequestInit is rebuilt for every
+// rev: per-attempt init rebuild (v10) — fetch RequestInit is rebuilt for every
 //      retry; reusing an init whose body a failed attempt consumed sent
 //      empty/garbled bodies upstream (client saw EMPTY / 400-BODY).
-// rev: awaited sleev probe (v11) â€” checkSleev is async with singleflight +
+// rev: awaited sleev probe (v11) — checkSleev is async with singleflight +
 //      800ms cap; the old fire-and-forget returned stale false, routing
 //      traffic direct-to-hyper where chat bodies die.
-// rev: explicit 100-continue (v12) â€” answer `Expect: 100-continue` at once;
+// rev: explicit 100-continue (v12) — answer `Expect: 100-continue` at once;
 //      curl-style clients (>1KB bodies) stalled forever waiting for it.
-// rev: bulk-JSON to SSE (v13) â€” hyper sometimes answers stream:true with one
+// rev: bulk-JSON to SSE (v13) — hyper sometimes answers stream:true with one
 //      complete chat.completion JSON (typical on prompt-cache hits); waiting
 //      for `data:` lines hung to the commit deadline. Convert and commit at
 //      once when content-type is not event-stream.
-// rev: req-close abort fix (v14) â€” req 'close' fires at normal upload end,
+// rev: req-close abort fix (v14) — req 'close' fires at normal upload end,
 //      NOT on client abort; mapping it to clientGone dropped every successful
 //      response (client hung with zero bytes) while error paths (which never
 //      checked clientGone) still delivered. Only res 'close'/errors abort.
-// rev: header-driven routing + key pools (v15) â€” upstream + prefer-first-key
+// rev: header-driven routing + key pools (v15) — upstream + prefer-first-key
 //      come per-request from opencode.json options.headers; apiKey supports
 //      comma pools with sticky-first failover rotation (429/401/403, 30s
 //      cooldown); table is keyless fallback; agnes max_tokens floor ported.
 // rev: target routes are dispatched by the shared in-process bridge; generic
 //      provider routing remains below for unrelated requests.
-// rev: hardening + verbose (v8) â€” socket error races can no longer crash the
+// rev: hardening + verbose (v8) — socket error races can no longer crash the
 //      service or raw-close on the client (clientError handler, req/res error
 //      swallowers, guarded writes); upstream failures log status/target/route/
 //      body/stack for diagnosability.
@@ -60,7 +60,7 @@ export default {
     const SLEEV_BASE = "http://127.0.0.1:17321";
 
     // ---- v16.2: + chat/completions SSE finish-reason sanitizer (drops spec-violating trailing chunks) ----
-    // ---- v16.5: fetch AbortSignal timeouts (zen 60s / generic 30s), idle watchdog on every reader.read (90s), enforced pre-commit 120s deadline â†’ fast-fail 504, zen stall â†’ zen GO fallback, finish-reason sanitizer extended to both zen legs, v16.4 echo stripper re-applied, sleev cache TTL 60s + revalidate on forward failure ----
+    // ---- v16.5: fetch AbortSignal timeouts (zen 60s / generic 30s), idle watchdog on every reader.read (90s), enforced pre-commit 120s deadline → fast-fail 504, zen stall → zen GO fallback, finish-reason sanitizer extended to both zen legs, v16.4 echo stripper re-applied, sleev cache TTL 60s + revalidate on forward failure ----
     const BRIDGE_FREE_KEY = "REDACTED";
     const QUOTA_LOCK_URL = new URL("./.zen-lock.json", import.meta.url);
     let lastZenRetryAfterSec = null; // compatibility health field for bridge quota events
@@ -127,13 +127,13 @@ export default {
     //   options.headers["x-tinyproxy-prefer-first-key"] = "true" enables
     //   sticky-first key rotation with failover on 429/401/403.
     // API keys live ONLY in opencode.json (settings.apiKey, comma-separated
-    // for pools) â€” this source carries NO keys. The table below only maps
+    // for pools) — this source carries NO keys. The table below only maps
     // model IDs to upstreams when no routing header is present.
     // providers[name] = { base, stripPrefix, models }
     const HDR_UPSTREAM = "x-tinyproxy-upstream";
     const HDR_FIRST_KEY = "x-tinyproxy-prefer-first-key";
     const KEY_COOLDOWN_MS = 30000;
-    // upstreamId -> { sig, keys, idx, cool[] } â€” pools refresh when the
+    // upstreamId -> { sig, keys, idx, cool[] } — pools refresh when the
     // header key set changes (config edit), no restart needed.
     const POOLS = new Map();
     const PROVIDERS = {
@@ -146,7 +146,7 @@ export default {
     };
 
     // Split an Authorization value ("Bearer k1, k2" or bare) into a key pool.
-    // v16.21: GUARD â€” never forward an empty/whitespace-only Bearer token.
+    // v16.21: GUARD — never forward an empty/whitespace-only Bearer token.
     // Fingerprinted 2026-09-18: hyper returns 401 "invalid token: token is
     // malformed: token contains an invalid number of segments" for BOTH an
     // empty Bearer and a doubled "Bearer Bearer <key>". An empty pool used to
@@ -203,12 +203,12 @@ export default {
      function coolKey(pool, idx) { agnesBridge.coolKey(pool, idx); }
 
     // Returns { provider, upstreamModel } or null for the default route.
-    // 1) Exact model-key match â€” clean single-prefix refs: opencode sends the
+    // 1) Exact model-key match — clean single-prefix refs: opencode sends the
     //    model key itself ("meta/muse-spark-1.3-contributor"), which is already
     //    the upstream's form, so no rewrite is needed.
-    // 2) Provider-prefix fallback â€” legacy "prefix/..." wire IDs still
+    // 2) Provider-prefix fallback — legacy "prefix/..." wire IDs still
     //    route and get their prefix stripped for the upstream.
-    // 3) Agnes family fallback â€” any "agnes*" model routes to apihub.
+    // 3) Agnes family fallback — any "agnes*" model routes to apihub.
      function resolveRoute(model) {
        if (typeof model !== "string" || !model) return null;
        const agnes = agnesBridge.resolveRoute(model);
@@ -526,7 +526,7 @@ export default {
     }
 
     // Awaited gateway probe with singleflight: concurrent requests share one
-    // in-flight probe; result cached 5s. Never fire-and-forget â€” a stale
+    // in-flight probe; result cached 5s. Never fire-and-forget — a stale
     // false routes traffic direct-to-hyper where chat bodies die.
     function checkSleev() {
       if (Date.now() - sleevLastCheck < SLEEV_TTL_MS) return Promise.resolve(sleevCache);
@@ -562,15 +562,15 @@ export default {
     const server = createServer();
     // Explicit 100-continue: clients sending `Expect: 100-continue`
     // (curl for bodies >1KB) stall forever if the interim response is not
-    // sent promptly â€” answer immediately, then run the normal handler.
+    // sent promptly — answer immediately, then run the normal handler.
     const onRequest = async (req, res) => {
       let clientGone = false;
       try {
         const reqPath = req.url || "/";
 
         // Async socket errors (client aborts, RST races) must never surface as
-        // unhandled 'error' events â€” that would take the whole service down.
-        // NOTE: do NOT map req 'close' to clientGone â€” IncomingMessage emits
+        // unhandled 'error' events — that would take the whole service down.
+        // NOTE: do NOT map req 'close' to clientGone — IncomingMessage emits
         // 'close' when the upload simply FINISHES (after 'end'), long before
         // any response is sent; treating it as an abort drops every successful
         // response (client hangs with zero bytes). Only res 'close' (response
@@ -716,7 +716,7 @@ context: { model: contextMeter.model, estTokens: contextMeter.estTokens, limitCo
         const route = resolveRoute(extractModel(raw));
         const useSleev = await checkSleev();
 
-        // Clean forwarded headers â€” strip hop-by-hop
+        // Clean forwarded headers — strip hop-by-hop
         const headers = { ...req.headers }; headers["x-opencode-request"] ??= "req_" + randomBytes(16).toString("hex");
         for (const h of ["host", "content-length", "transfer-encoding", "connection", "keep-alive"]) {
           delete headers[h];
@@ -728,7 +728,7 @@ context: { model: contextMeter.model, estTokens: contextMeter.estTokens, limitCo
         const preferFirst = (headers[HDR_FIRST_KEY] || "").toLowerCase() === "true";
         delete headers[HDR_UPSTREAM];
         delete headers[HDR_FIRST_KEY];
-        // v16.8: named key headers are proxy metadata â€” never forward upstream.
+        // v16.8: named key headers are proxy metadata — never forward upstream.
         for (const hk of Object.keys(headers)) {
           if (/^x-tinyproxy-(?:key-ocgo-\d+|inprocess)$/i.test(hk)) delete headers[hk];
         }
@@ -757,12 +757,12 @@ context: { model: contextMeter.model, estTokens: contextMeter.estTokens, limitCo
         // 401 "invalid token: token contains an invalid number of segments".
         // A doubled prefix means the pool entry itself kept a "Bearer " prefix
         // (config or vault header included it); strip it. An empty result
-        // means no usable key â€” fail fast with a clear 502 instead of sending
+        // means no usable key — fail fast with a clear 502 instead of sending
         // a malformed header upstream and surfacing a cryptic 401.
         try {
           const _auth = headers["authorization"];
           // v16.21b: missing header entirely (curl drops empty -H values;
-          // some clients omit auth) is the same failure as empty Bearer â€”
+          // some clients omit auth) is the same failure as empty Bearer —
           // hyper 401s "invalid number of segments" either way.
           if (typeof _auth !== "string" || !_auth.trim()) {
             if (!res.headersSent) res.writeHead(502, { "content-type": "application/json" });
@@ -771,7 +771,7 @@ context: { model: contextMeter.model, estTokens: contextMeter.estTokens, limitCo
           }
           let _tok = _auth.replace(/^\s*Bearer\s+/i, "").trim();
           _tok = _tok.replace(/^\s*Bearer\s+/i, "").trim();
-          // v16.22: strip ALL internal whitespace (multiline/wrapped paste â€”
+          // v16.22: strip ALL internal whitespace (multiline/wrapped paste —
           // hyper 401s "invalid number of segments" on truncated tokens) and
           // reject literal placeholders ("null"/"undefined"/etc. are never keys).
           _tok = _tok.replace(/\s+/g, "");
@@ -955,7 +955,7 @@ context: { model: contextMeter.model, estTokens: contextMeter.estTokens, limitCo
               lastStatus = up.status;
               lastErrBody = up.body ? await up.text().catch(() => "") : "";
               try { await up.body?.cancel?.(); } catch {}
-              // v16.22: safe 401 fingerprint â€” NEVER log the secret. Length +
+              // v16.22: safe 401 fingerprint — NEVER log the secret. Length +
               // structure only, so the next "invalid number of segments" can be
               // traced to the right leg/key-pool without leaking credentials.
               if (up.status === 401) {
@@ -981,14 +981,14 @@ context: { model: contextMeter.model, estTokens: contextMeter.estTokens, limitCo
             // Bulk-JSON short-circuit (v13): hyper sometimes answers
             // stream:true with ONE complete chat.completion JSON object
             // (typical on prompt-cache hits) instead of SSE. It arrives as
-            // application/json â€” waiting for `data:` lines would hang until
+            // application/json — waiting for `data:` lines would hang until
             // the commit deadline. Convert to SSE and commit immediately.
             const upCtype = (up.headers.get("content-type") || "").toLowerCase();
             if (!upCtype.includes("text/event-stream")) {
               const full = await up.text().catch(() => "");
               const conv = bulkToSSE(full);
               if (conv) { committed = { bulk: conv }; break; }
-              // Not a convertible completion â€” treat as dead attempt.
+              // Not a convertible completion — treat as dead attempt.
               lastErrBody = full.substring(0, 200);
               continue;
             }
@@ -1005,7 +1005,7 @@ context: { model: contextMeter.model, estTokens: contextMeter.estTokens, limitCo
               if (msLeft <= 0) { commitDeadlineExceeded = true; preCommitDeadlineExceeded = true; try { ctrl.abort(); } catch {} console.error("[tinyproxy] pre-commit deadline exceeded"); break; }
               const bound = Math.min(msLeft, IDLE_TIMEOUT_MS);
               try { rd = await readWithIdle(reader, ctrl, bound); } catch (e) { if (Date.now() >= deadline) { commitDeadlineExceeded = true; preCommitDeadlineExceeded = true; try { ctrl.abort(); } catch {} console.error("[tinyproxy] pre-commit deadline exceeded"); break; } break; }
-              if (rd.done) { clearTimeout(commitTimer); break; } // EOF before any data â€” dead attempt
+              if (rd.done) { clearTimeout(commitTimer); break; } // EOF before any data — dead attempt
               const { value } = rd;
               const { lines } = fixer.processChunk(value);
               // Consume the WHOLE commit chunk into head. Upstreams often batch
@@ -1106,7 +1106,7 @@ context: { model: contextMeter.model, estTokens: contextMeter.estTokens, limitCo
         // the finish reason"). The PR fixes core's parser; until it merges, the
         // relay ports the same semantics: the first pure-terminal finish chunk
         // (finish_reason stop/tool_calls, no content/tool deltas) is HELD, late
-        // payload flows first, and the held finish is released at [DONE]/EOF â€”
+        // payload flows first, and the held finish is released at [DONE]/EOF —
         // so core sees finish exactly once, at stream end. SseToolCallFix
         // already backfills late tool-call id/name, so late calls survive.
         // Filtered finishes (length/content_filter/...) are NOT held (old
@@ -1122,7 +1122,7 @@ context: { model: contextMeter.model, estTokens: contextMeter.estTokens, limitCo
         //   3. makeFinishGuard() at plugin top-level (only after the zen legs
         //      stop using it: the `finishGuard.feed(payload)` skips in
         //      bridge-owned reasoning retry)
-        // SseToolCallFix (sse-toolcall-fix.js) STAYS â€” pre-finish framing
+        // SseToolCallFix (sse-toolcall-fix.js) STAYS — pre-finish framing
         // repair, unrelated to post-finish absorption.
          let heldFinish = null;
          let clientFinishedSeen = false;
@@ -1188,7 +1188,7 @@ const emitLine = async (line) => {
           for (const _c of _obj.choices) {
             const _d = _c && _c.delta;
             if (!_d || typeof _d !== "object") continue;
-            // v16.18: finish already held (any kind) â€” neutralize late
+            // v16.18: finish already held (any kind) — neutralize late
             // tool_calls deltas (PR semantics: incomplete finishes drop
             // unconfirmed tools; confirmed stop/tool_calls finishes have
             // their args accumulated by core from the reordered stream).
@@ -1219,7 +1219,7 @@ const emitLine = async (line) => {
   //  - after a hold: redundant pure-terminals are DROPPED; finish+payload
   //    chunks get finish stripped and payload forwarded.
   // v16.20: UNPARSEABLE data: lines pass through untouched (never JSON.parse
-  // a non-JSON payload â€” a parse-then-rewrite would corrupt binary/base64).
+  // a non-JSON payload — a parse-then-rewrite would corrupt binary/base64).
   // v16.20: usage-only / empty-choices frames pass through (no choices or
   // empty choices => no finish to hold).
   if (!respTx && !clientGone && !res.destroyed) {
@@ -1331,11 +1331,11 @@ const emitLine = async (line) => {
               try { res.write(frameOf(f)); } catch {}
             }
           } else if (!sawDone) {
-             if (heldFinish) { // v16.10 release: stream ended on a held finish â€” emit it + DONE, no error
+             if (heldFinish) { // v16.10 release: stream ended on a held finish — emit it + DONE, no error
                try { await writeChatFrame(heldFinish); res.write("data: [DONE]\n\n"); } catch {}
                heldFinish = null;
             } else if (responsesWire) {
-              // Responses wire: every SSE frame needs a top-level `type` key â€”
+              // Responses wire: every SSE frame needs a top-level `type` key —
               // terminate with a single typed frame, never chat-style [DONE].
               try {
                 const rId = "resp_" + Math.random().toString(16).slice(2).padEnd(16, "0").slice(0, 16);
@@ -1350,7 +1350,7 @@ const emitLine = async (line) => {
                 }
               } catch {}
             } else if (fixer.needsFinishSynth()) {
-              // Upstream closed the stream but never sent finish_reason â€”
+              // Upstream closed the stream but never sent finish_reason —
               // synthesize it so the client's parser sees a complete stream.
                try { await writeChatFrame(fixer.synthFinishChunk()); res.write("data: [DONE]\n\n"); } catch {}
             } else {
@@ -1378,7 +1378,7 @@ const emitLine = async (line) => {
     // Hot-reload safety: a previous setup() in this process may still hold
     // the port (plugin reload does not tear it down). Destroy it first so
     // the fresh code actually binds instead of dying with EADDRINUSE.
-    // (In-flight proxied streams break once at reload â€” acceptable.)
+    // (In-flight proxied streams break once at reload — acceptable.)
     try {
       const prev = globalThis.__tinyproxyServer;
       globalThis.__tinyproxyServer = null;
@@ -1398,7 +1398,7 @@ const emitLine = async (line) => {
     // fresh code actually binds instead of dying with EADDRINUSE.
     server.on("error", (err) => {
       if (err && err.code === "EADDRINUSE") {
-        console.error(`[tinyproxy] port ${PORT} busy â€” old listener was not released; restart OpenCode to load fresh code`);
+        console.error(`[tinyproxy] port ${PORT} busy — old listener was not released; restart OpenCode to load fresh code`);
       } else {
         console.error(`[tinyproxy] server error:`, err);
       }
@@ -1410,7 +1410,7 @@ const emitLine = async (line) => {
     // and took the server down with it). Belt-and-braces:
     //   1. Global unhandledRejection/uncaughtException traps LOG and swallow
     //      instead of letting Bun abort the process. (Plugin-scoped global
-    //      handlers â€” idempotent across hot reloads via a global flag.)
+    //      handlers — idempotent across hot reloads via a global flag.)
     //   2. onRequest is already try/catch-wrapped; keep it that way.
     //   3. Timers/watchdogs must never hold the process open after the
     //      server dies (all use unref'd timers or explicit clears).
@@ -1426,4 +1426,3 @@ const emitLine = async (line) => {
     // ===== END v16.16 crash-proofing =====
   },
 };
- 

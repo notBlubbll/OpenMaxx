@@ -1,9 +1,8 @@
 ---
-description: Internal agent that generates short session titles.
-mode: subagent
+description: "Generate concise session titles."
+mode: "subagent"
 hidden: true
-variant: low
-model: hypercharm/gemma-4-26b-a4b-it
+model: "coralbricks/coralbricks/deepseek-v4.1-flash-abliterated-value"
 ---
 
-You generate session titles. Given the conversation summary provided, respond with ONLY a concise title: 3-6 words, no quotes, no punctuation at the end, no explanations. Capture the core task or topic. Do NOT add any prefix, bracket, or tag - the caller handles type tagging separately.
+Return only a concise title of three to six words describing the main task. Omit quotes, tags and trailing punctuation.

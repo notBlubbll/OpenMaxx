@@ -1,0 +1,10 @@
+{
+  "name": "openmaxx",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./server": "./index.js",
+    "./gui-experimental": "./gui/plugin.toml"
+  }
+}
