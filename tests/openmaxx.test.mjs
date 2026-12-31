@@ -57,8 +57,47 @@ async function setup(t) {
     model: { list: () => ({ data: catalog }) }, agent: { reload() {}, transform() {} }, session: register, tool: register,
     rpc: { register: (_, methods) => { rpc = methods } },
   })
-  return { hooks, rpc, read: role => readFile(join(dir, `agents/${role}.md`), "utf8") }
+  return { hooks, rpc, session: register, store, read: role => readFile(join(dir, `agents/${role}.md`), "utf8") }
 }
+
+test("Sync session follows nested role overrides, pagination and inherited models, scoped to the parent", async t => {
+  const { rpc, session, store } = await setup(t)
+  const sessionID = "ses_root"
+  const old = { providerID: "demo", id: "org/test", variant: "low" }
+  const high = { ...old, variant: "high" }
+  const plain = { providerID: "demo", id: "plain" }
+  store.set("roles:ses_root", { process: "demo/org/test#high", coordinator: "demo/plain", edit: "demo/plain" })
+  store.set("roles:ses_p", { edit: "demo/org/test#high" })
+  const child = (id, agent, parentID = sessionID, model = old) => ({ id, agent, parentID, model })
+  const children = [
+    child("ses_p", "process"), child("ses_ok", "process", sessionID, high),
+    child("ses_c", "Execution"), child("ses_inherit", "general", "ses_p"),
+    child("ses_edit", "edit", "ses_p"), child("ses_custom", "custom"),
+    child("ses_other", "process", "ses_unrelated"), { ...child("ses_archived", "process"), time: { archived: 1 } },
+  ]
+  session.get = () => ({ data: { id: sessionID, model: plain } })
+  session.list = ({ parentID, cursor }) => {
+    if (cursor === "page2") return { data: children.slice(2) }
+    if (parentID === sessionID) return { data: children.slice(0, 2), cursor: { next: "page2" } }
+    return { data: children.filter(c => c.parentID === parentID) }
+  }
+  const calls = []
+  session.switchModel = ({ sessionID, model }) => {
+    calls.push(sessionID)
+    if (sessionID === "ses_c" && calls.length === 2) throw Error("unavailable")
+    children.find(c => c.id === sessionID).model = model
+  }
+  const expected = (await rpc.state({ sessionID })).models
+  assert.equal((await rpc.sessionModels({ sessionID })).count, 4)
+  assert.match((await rpc.sessionModels({ sessionID, apply: true, expected: {} })).error, /changed/)
+  assert.deepEqual(calls, [])
+  const sync = () => rpc.sessionModels({ sessionID, apply: true, expected })
+  assert.deepEqual(await sync(), { sessionID, updated: 3, count: 1 })
+  assert.deepEqual(calls, ["ses_p", "ses_c", "ses_inherit", "ses_edit"])
+  assert.deepEqual(await sync(), { sessionID, updated: 1, count: 0 })
+  assert.deepEqual(children.slice(0, 5).map(c => c.model), [high, high, plain, high, high])
+  assert.equal((await rpc.sessionModels({ sessionID })).count, 0)
+})
 
 test("direct mode is isolated and reversible", async t => {
   const { hooks, rpc } = await setup(t)
@@ -203,7 +242,13 @@ test("role tools filter calls in child sessions and respect sync, alias and glob
 })
 
 test("Desktop stages model, effort, reset and direct mode until Save; Abort discards them", async t => {
-  const { rpc, read } = await setup(t)
+  const { rpc, read, session } = await setup(t)
+  const events = {}
+  const root = { id: "ses_gui", model: { providerID: "demo", id: "plain" } }
+  const child = { id: "ses_existing", parentID: root.id, agent: "general", model: root.model }
+  session.get = () => root
+  session.list = ({ parentID }) => ({ data: parentID === root.id ? [child] : [] })
+  session.switchModel = ({ model }) => { child.model = model }
   const jobs = []
   let panel, popup, query = "", visible = false
   const editor = { SetText: s => { query = s }, Version: () => query, Text: () => query }
@@ -216,6 +261,7 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
     Store: { Value: (_, value) => ({ Get: () => value, Set: v => { value = v } }) },
     Sessions: { Routed: () => ({ id: "ses_gui" }), RoutedChanged: { Connect() {} } },
     Server: {
+      OnEvent: name => ({ Connect: fn => { events[name] = fn } }),
       RpcAsync: async (_, name, input) => ({ ok: true, json: { output: await rpc[name](input) } }),
       RequestAsync: async (_, path) => ({ ok: true, json: { data: path === "/api/model" ? catalog : [] } }),
     },
@@ -226,7 +272,7 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   }
   vm.runInNewContext(await readFile(new URL("../plugins/openmaxx/gui/init.js", import.meta.url), "utf8"), {
     module: {}, require: id => id === "@opencode/ui" ? ui : { defineWindow: fn => fn(ctx) },
-    task: { spawn: fn => jobs.push(fn()) },
+    task: { spawn: fn => jobs.push(fn()), delay: (_, fn) => jobs.push(fn()) },
   })
   function find(key) {
     const stack = [(visible ? popup : panel).render({ Memo: (_, __, fn) => fn(), Handler: fn => fn })]
@@ -244,6 +290,14 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
     await Promise.all(jobs)
   }
   await Promise.all(jobs)
+  assert.equal(find("sync-session"), undefined)
+  child.model = { ...root.model, variant: "high" }
+  events["session.updated"]({})
+  await Promise.all(jobs)
+  assert.equal(find("sync-session").text, "Sync session")
+  await press("sync-session")
+  assert.equal(find("sync-session"), undefined)
+  assert.deepEqual(child.model, root.model)
   await press("tools-research-worker-linked")
   await press("tool-research-worker-linked-Shell")
   assert.equal(find("tools-research-worker").label, "Tools 5/11")
@@ -285,8 +339,11 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   await press("direct")
   await press("save")
   assert.equal((await rpc.state({ sessionID: "ses_gui" })).direct, true)
+  assert.equal(find("sync-session").text, "Sync session")
+  assert.deepEqual(child.model, root.model)
   assert.doesNotMatch(await read("general"), /^model:/m)
   await press("sync")
+  assert.equal(find("sync-session"), undefined)
   assert.equal((await rpc.state({ sessionID: "ses_gui" })).direct, true)
   await press("abort")
   await press("default")

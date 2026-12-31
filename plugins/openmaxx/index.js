@@ -12,7 +12,14 @@ const tags = {
 const rolePrefix = /^\s*\[\s*(?:\p{Extended_Pictographic}\uFE0F?\s*)?(?:process|detective|coordinator|execution|general|research(?:[ -]?worker)?|edit|explore)\s*\]\s*/iu
 const obj = { type: "object", additionalProperties: true }
 const method = { input: obj, output: obj }
-const rpc = { id: "openmaxx.panel", events: {}, methods: { state: method, save: method } }
+const rpc = { id: "openmaxx.panel", events: {}, methods: { state: method, save: method, sessionModels: method } }
+function modelRef(value) {
+  const [base, variant] = value.split("#")
+  const slash = base.indexOf("/")
+  if (slash < 1 || slash === base.length - 1) throw Error("Invalid configured model")
+  return { providerID: base.slice(0, slash), id: base.slice(slash + 1), ...(variant ? { variant } : {}) }
+}
+const matches = (a, b) => a?.providerID === b.providerID && a?.id === b.id && (a?.variant || "") === (b.variant || "")
 const directKey = id => `direct:${id}`
 const overridesKey = id => `roles:${id}`
 const globalDirect = "default:direct"
@@ -83,11 +90,9 @@ export default {
       for (const role of [...roles, "Execution"]) {
         if (!editor.get(role)) continue
         const { model } = await agent(role)
-        const [base, variant] = model.split("#")
-        const slash = base.indexOf("/")
         editor.update(role, draft => {
           if (!model) delete draft.model
-          else draft.model = { providerID: base.slice(0, slash), id: base.slice(slash + 1), ...(variant ? { variant } : {}) }
+          else draft.model = modelRef(model)
         })
       }
     })
@@ -133,6 +138,46 @@ export default {
       return { sessionID, direct: await isDirect(sessionID), defaultDirect: !!await store.get(globalDirect),
         defaults: models, models: { ...models, ...local }, originals, local, groups, tools, defaultTools }
     }
+    // A role is selected by its spawning parent. Inheriting grandchildren
+    // follow the parent's planned model, even when both need a switch.
+    async function sessionModels({ sessionID, apply = false, expected }) {
+      const { models, defaults } = await state({ sessionID })
+      if (apply && [...roles].some(role => expected?.[role] !== models[role]))
+        throw Error("Configuration changed. Refresh before syncing.")
+      const result = await ctx.session.get({ sessionID })
+      const root = result.data ?? result
+      if (root.id !== sessionID || root.time?.archived) throw Error("Select an active session")
+      const seen = new Set([sessionID])
+      const queue = [{ id: sessionID, model: root.model, config: models }]
+      const changes = []
+      for (const parent of queue) {
+        let cursor
+        do {
+          const page = await ctx.session.list(cursor ? { cursor } : { parentID: parent.id, archived: false, limit: 100 })
+          for (const child of page.data) {
+            if (child.parentID !== parent.id || child.time?.archived || seen.has(child.id)) continue
+            seen.add(child.id)
+            const role = child.agent === "Execution" ? "coordinator" : child.agent
+            const target = roles.has(role) ? (parent.config[role] ? modelRef(parent.config[role]) : parent.model) : child.model
+            if (target && !matches(child.model, target)) changes.push({ sessionID: child.id, model: target })
+            const local = await store.get(overridesKey(child.id))
+            const config = { ...(local?.followGlobal ? defaults : parent.config) }
+            for (const key of Object.keys(local || {})) {
+              if (roles.has(key)) config[key] = local[key] || defaults[key]
+            }
+            queue.push({ id: child.id, model: target, config })
+          }
+          cursor = page.cursor?.next
+        } while (cursor)
+      }
+      if (!apply) return { sessionID, count: changes.length }
+      let failed = 0
+      for (const change of changes) {
+        try { await ctx.session.switchModel(change) }
+        catch { failed++ }
+      }
+      return { sessionID, count: failed, updated: changes.length - failed }
+    }
     await ctx.session.hook("context", async event => {
       const blocked = await disabled(event.sessionID, event.agent)
       for (const name of Object.keys(event.tools)) {
@@ -173,9 +218,7 @@ export default {
       if (event.kind !== "title") return
       const model = (await overrides(event.sessionID)).title
       if (!model) return
-      const [base, variant] = model.split("#")
-      const slash = base.indexOf("/")
-      event.model = { providerID: base.slice(0, slash), id: base.slice(slash + 1), ...(variant ? { variant } : {}) }
+      event.model = modelRef(model)
     })
     let saving = false
     async function apply(input) {
@@ -286,6 +329,14 @@ export default {
     }
     await ctx.rpc.register(rpc, {
       state,
+      async sessionModels(input) {
+        if (input.apply !== undefined && typeof input.apply !== "boolean") return { error: "Invalid sync request" }
+        if (saving) return { error: "Another save is in progress." }
+        if (input.apply) saving = true
+        try { return await sessionModels(input) }
+        catch (error) { return { error: error.message } }
+        finally { if (input.apply) saving = false }
+      },
       async save(input) {
         if (saving) return { error: "Another save is in progress." }
         saving = true
