@@ -33,6 +33,8 @@ Tool choices also use plugin storage. Unchecking a group hides the corresponding
 
 ### Default tool access
 
+![Process Tools panel with Read files, Delegate, and Ask user checked out of eleven tool groups](openmaxx-tools.png)
+
 | Role | Enabled groups |
 |---|---|
 | Process | Read files, delegate, ask user |
