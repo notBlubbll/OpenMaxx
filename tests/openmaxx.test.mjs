@@ -132,6 +132,37 @@ test("session overrides reach nested spawns, Sync clears them and Make default p
   assert.match(await read("edit"), /org\/test#low/)
 })
 
+test("fresh installs display and enforce the same role-specific defaults", async t => {
+  const { hooks, rpc } = await setup(t)
+  const sessionID = "ses_defaults"
+  const initial = await rpc.state({ sessionID })
+  const tools = ["read", "grep", "patch", "shell", "websearch", "subagent", "execute", "skill", "question", "write_findings", "prism_generate_image"]
+  const expected = {
+    process: ["read", "subagent", "question"],
+    detective: ["read", "grep", "subagent", "write_findings"],
+    coordinator: ["read", "grep", "subagent"],
+    research: ["read", "grep", "websearch", "subagent", "skill", "write_findings"],
+    "research-worker": ["read", "grep", "websearch", "write_findings"],
+    edit: ["read", "grep", "patch", "shell", "skill", "write_findings"],
+    explore: ["read", "grep"],
+    general: tools.slice(0, -1),
+    title: [],
+  }
+  for (const [agent, enabled] of Object.entries(expected)) {
+    const event = { agent, sessionID, tools: Object.fromEntries(tools.map(t => [t, {}])), system: [] }
+    await hooks.context(event)
+    assert.deepEqual(Object.keys(event.tools), enabled, agent)
+    assert.deepEqual(initial.tools[agent], initial.groups.filter((_, i) => !enabled.includes(tools[i])))
+  }
+  await assert.rejects(hooks["execute.before"]({ sessionID, agent: "Execution", tool: "bash" }), /disabled/)
+  await assert.rejects(hooks["execute.before"]({ sessionID, agent: "research-worker", tool: "task" }), /disabled/)
+  await assert.rejects(hooks["execute.before"]({ sessionID, agent: "explore", tool: "write" }), /disabled/)
+  await hooks["execute.before"]({ sessionID, agent: "edit", tool: "shell" })
+  const all = await rpc.save({sessionID, expected: initial, makeDefault: true, toolChanges: { explore: [] }})
+  assert.deepEqual(all.defaultTools.explore, [])
+  assert.deepEqual(all.defaultTools.title, initial.defaultTools.title)
+})
+
 test("role tools filter calls in child sessions and respect sync, alias and global defaults", async t => {
   const { hooks, rpc } = await setup(t)
   const sessionID = "ses_test"
@@ -141,17 +172,17 @@ test("role tools filter calls in child sessions and respect sync, alias and glob
     await hooks.context(event)
     return Object.keys(event.tools)
   }
-  const toolChanges = { coordinator: ["Edit files", "Shell"], "research-worker": ["Delegate"] }
+  const toolChanges = { coordinator: ["Edit files", "Shell", "Delegate"], "research-worker": ["Delegate"] }
   assert.ok((await save({ toolChanges: { edit: ["unknown"] } })).error)
   await save({ toolChanges })
-  assert.deepEqual(await tools("ses_child", "Execution"), ["read", "subagent"])
-  assert.ok((await tools("ses_other", "coordinator")).includes("shell"))
+  assert.deepEqual(await tools("ses_child", "Execution"), ["read"])
+  assert.ok((await tools("ses_other", "coordinator")).includes("subagent"))
   assert.ok(!(await tools("ses_child", "research-worker")).includes("subagent"))
   await assert.rejects(hooks["execute.before"]({ sessionID, agent: "coordinator", tool: "patch" }), /disabled/)
   await save({ sync: true })
-  assert.ok((await tools(sessionID, "coordinator")).includes("shell"))
+  assert.ok((await tools(sessionID, "coordinator")).includes("subagent"))
   await save({ makeDefault: true, toolChanges })
-  assert.deepEqual(await tools("ses_other", "coordinator"), ["read", "subagent"])
+  assert.deepEqual(await tools("ses_other", "coordinator"), ["read"])
   await save({ toolChanges: { coordinator: [] } })
   assert.ok((await tools(sessionID, "coordinator")).includes("shell"))
 })
@@ -200,9 +231,9 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   await Promise.all(jobs)
   await press("tools-research-worker-linked")
   await press("tool-research-worker-linked-Shell")
-  assert.equal(find("tools-research-worker").label, "Tools 10/11")
+  assert.equal(find("tools-research-worker").label, "Tools 5/11")
   await press("abort")
-  assert.equal(find("tools-research-worker").label, "Tools 11/11")
+  assert.equal(find("tools-research-worker").label, "Tools 4/11")
   assert.equal(find("tools-research-worker").h, 19)
   await press("tools-edit")
   await press("none-edit")
@@ -210,7 +241,7 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   assert.equal(find("tools-edit").label, "Tools 0/11")
   await press("defaults-edit")
   await press("save")
-  assert.equal(find("tools-edit").label, "Tools 11/11")
+  assert.equal(find("tools-edit").label, "Tools 6/11")
   await press("model-research-worker-linked")
   await press("demo/plain")
   assert.equal(find("model-research-worker").help, "demo/plain")

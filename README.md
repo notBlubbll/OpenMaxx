@@ -29,6 +29,22 @@ Turning off orchestration leaves running children alone. Session settings and th
 
 Tool choices also use plugin storage. Unchecking a group hides the corresponding tools and blocks direct calls. Checking a group leaves OpenCode's existing permissions in force. This controls tool names, not every possible action: for example, Shell can still write files when Edit files is off. Code Mode controls `execute` and its integrations together. Title generation may have no tools available. Keep Delegate enabled for agents that need workers.
 
+### Default tool access
+
+| Role | Enabled groups |
+|---|---|
+| Process | Read files, delegate, ask user |
+| Detective | Read and search files, delegate, findings |
+| Coordinator / Execution | Read and search files, delegate |
+| Research | Read and search files, web, delegate, skills, findings |
+| Research worker | Read and search files, web, findings |
+| Edit | Read, search and edit files, shell, skills, findings |
+| Explore | Read and search files |
+| General | All groups except image generation |
+| Title | None |
+
+These defaults apply to the eleven managed groups. Explicit session settings take precedence over saved global settings, which take precedence over this table. **All** is an explicit choice. **Defaults** restores the current global selection for a role. Tools from other plugins outside these groups follow OpenCode permissions.
+
 ## How a task moves through OpenMaxx
 
 ```mermaid

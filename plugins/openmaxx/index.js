@@ -25,6 +25,21 @@ const toolGroups = {
   "Image generation": ["prism_generate_image"],
 }
 const groups = Object.keys(toolGroups)
+// Stored settings are lists of disabled groups. An explicit [] means All.
+const allowed = {
+  process: ["Read files", "Delegate", "Ask user"],
+  detective: ["Read files", "Search files", "Delegate", "Findings"],
+  coordinator: ["Read files", "Search files", "Delegate"],
+  research: ["Read files", "Search files", "Web", "Delegate", "Skills", "Findings"],
+  "research-worker": ["Read files", "Search files", "Web", "Findings"],
+  edit: ["Read files", "Search files", "Edit files", "Shell", "Skills", "Findings"],
+  explore: ["Read files", "Search files"],
+  general: ["Read files", "Search files", "Edit files", "Shell", "Web", "Delegate", "Code Mode", "Skills", "Ask user", "Findings"],
+  title: [],
+}
+const roleDefaults = Object.fromEntries([...roles].map(role => [
+  role, groups.filter(group => !allowed[role].includes(group)),
+]))
 const toolGroup = new Map(Object.entries(toolGroups).flatMap(([group, names]) => names.map(name => [name, group])))
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const folder = () => join(process.env.OPENCODE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode"), "agents")
@@ -92,10 +107,11 @@ export default {
       return Object.fromEntries(Object.entries(merged).filter(([, value]) => value))
     }
     const isDirect = async id => (await store.get(directKey(id))) ?? !!await store.get(globalDirect)
+    const toolDefaults = async () => ({ ...roleDefaults, ...await store.get("default:tools") })
     const disabled = async (id, name) => {
       const role = name === "Execution" ? "coordinator" : name
       if (!roles.has(role)) return []
-      return (await overrides(id, toolKey))[role] ?? (await store.get("default:tools"))?.[role] ?? []
+      return (await overrides(id, toolKey))[role] ?? (await toolDefaults())[role]
     }
     async function state({ sessionID }) {
       if (!/^ses_[\w-]+$/.test(sessionID)) throw Error("Select an active session")
@@ -106,7 +122,7 @@ export default {
         if (typeof original === "string") originals[role] = original
       }
       const local = await overrides(sessionID)
-      const defaultTools = await store.get("default:tools") || {}
+      const defaultTools = await toolDefaults()
       const tools = { ...defaultTools, ...await overrides(sessionID, toolKey) }
       return { sessionID, direct: await isDirect(sessionID), defaultDirect: !!await store.get(globalDirect),
         defaults: models, models: { ...models, ...local }, originals, local, groups, tools, defaultTools }
@@ -184,7 +200,9 @@ export default {
             if (!makeDefault && !child && same(list, before.defaultTools[role] || [])) delete next[role]
             else next[role] = list
           }
-          if (makeDefault) settings.push(["default:tools", next])
+          if (makeDefault) settings.push(["default:tools", Object.fromEntries(
+            Object.entries(next).filter(([role, list]) => !same(list, roleDefaults[role]))
+          )])
           settings.push([toolKey(sessionID), makeDefault ? (child ? { followGlobal: true } : undefined) : next])
         }
         const result = Object.keys(changes).length ? await ctx.model.list() : []
