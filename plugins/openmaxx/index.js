@@ -20,6 +20,12 @@ function modelRef(value) {
   return { providerID: base.slice(0, slash), id: base.slice(slash + 1), ...(variant ? { variant } : {}) }
 }
 const matches = (a, b) => a?.providerID === b.providerID && a?.id === b.id && (a?.variant || "") === (b.variant || "")
+const inherited = value => value === "inherit" || value.startsWith("inherit#")
+const chat = m => m.enabled !== false && (!m.type || m.type === "chat")
+const variants = m => m.variants?.length
+  ? m.variants.filter(v => !v.disabled && v.enabled !== false).map(v => v.id)
+  : m.capabilities?.reasoning?.effort || []
+const inheritKey = role => `inherit:${role}`
 const directKey = id => `direct:${id}`
 const overridesKey = id => `roles:${id}`
 const globalDirect = "default:direct"
@@ -84,6 +90,31 @@ export default {
   id: "openmaxx",
   async setup(ctx) {
     const store = ctx.storage
+    async function catalog() {
+      const result = await ctx.model.list()
+      const models = result.data ?? result.models ?? result
+      if (!Array.isArray(models)) throw Error("Unexpected model catalog")
+      return models.filter(chat)
+    }
+    async function resolve(value, parent, getModels = catalog) {
+      if (!value) return parent
+      if (!inherited(value)) return modelRef(value)
+      if (!parent?.providerID || !parent.id) throw Error("Cannot inherit without a parent model")
+      const effort = value.split("#")[1]
+      if (!effort) return parent
+      const m = (await getModels()).find(m => m.providerID === parent.providerID && m.id === parent.id)
+      if (!m || !variants(m).includes(effort))
+        throw Error(`${parent.providerID}/${parent.id} has no exact '${effort}' variant. Choose another level or inherit reasoning.`)
+      return { providerID: parent.providerID, id: parent.id, variant: effort }
+    }
+    async function selection(sessionID, role) {
+      const local = (await overrides(sessionID))[role]
+      const value = local || await store.get(inheritKey(role))
+      if (!value || (!local && (await agent(role)).model)) return
+      if (!inherited(value)) return modelRef(value)
+      const result = await ctx.session.get({ sessionID })
+      return resolve(value, (result.data ?? result).model)
+    }
     // Agent reload rebuilds the registry but can reuse cached Markdown.
     // Read the same files on each rebuild so the next child sees the edit.
     await ctx.agent.transform(async editor => {
@@ -128,7 +159,7 @@ export default {
       if (!/^ses_[\w-]+$/.test(sessionID)) throw Error("Select an active session")
       const models = {}, originals = {}
       for (const role of roles) {
-        models[role] = (await agent(role)).model
+        models[role] = (await agent(role)).model || await store.get(inheritKey(role)) || ""
         const original = await store.get(`original:${role}`)
         if (typeof original === "string") originals[role] = original
       }
@@ -155,6 +186,8 @@ export default {
       const seen = new Set([sessionID])
       const queue = [{ id: sessionID, model: root.model, config: models }]
       const changes = []
+      let registry
+      const getModels = () => registry ??= catalog()
       for (const parent of queue) {
         let cursor
         do {
@@ -163,7 +196,7 @@ export default {
             if (child.parentID !== parent.id || child.time?.archived || seen.has(child.id)) continue
             seen.add(child.id)
             const role = child.agent === "Execution" ? "coordinator" : child.agent
-            const target = busy(child) && roles.has(role) ? (parent.config[role] ? modelRef(parent.config[role]) : parent.model) : child.model
+            const target = busy(child) && roles.has(role) ? await resolve(parent.config[role], parent.model, getModels) : child.model
             if (target && !matches(child.model, target)) changes.push({ child, model: target })
             const local = await store.get(overridesKey(child.id))
             const config = { ...(local?.followGlobal ? defaults : parent.config) }
@@ -223,14 +256,13 @@ export default {
         event.input = { ...input, description: `[${tag}] ${label}`.trim() }
       }
       if (input.model) return
-      const model = (await overrides(event.sessionID))[role]
-      if (model) event.input = { ...event.input, model }
+      const model = await selection(event.sessionID, role)
+      if (model) event.input = { ...event.input, model: `${model.providerID}/${model.id}${model.variant ? "#" + model.variant : ""}` }
     })
     await ctx.session.hook("experimental.model.resolve", async event => {
       if (event.kind !== "title") return
-      const model = (await overrides(event.sessionID)).title
-      if (!model) return
-      event.model = modelRef(model)
+      const model = await selection(event.sessionID, "title")
+      if (model) event.model = model
     })
     let saving = false
     async function apply(input) {
@@ -272,24 +304,21 @@ export default {
           )])
           settings.push([toolKey(sessionID), makeDefault ? (child ? { followGlobal: true } : undefined) : next])
         }
-        const result = Object.keys(changes).length ? await ctx.model.list() : []
-        const models = result.data ?? result.models ?? result
+        const models = Object.keys(changes).length ? await catalog() : []
         for (const [role, model] of Object.entries(changes)) {
           if (!roles.has(role) || typeof model !== "string" || model.length > 300 ||
-              (model && !/^[^/\s#]+\/[^\s#]+(#[^\s#]+)?$/.test(model))) throw Error("Invalid role or model")
+              (model && !/^(?:inherit|[^/\s#]+\/[^\s#]+)(#[^\s#]+)?$/.test(model))) throw Error("Invalid role or model")
           const entry = await agent(role)
-          if (expected?.models?.[role] !== before.models[role] || expected?.defaults?.[role] !== entry.model) throw Error(`${role} changed. Abort and refresh.`)
+          const current = entry.model || await store.get(inheritKey(role)) || ""
+          if (expected?.models?.[role] !== before.models[role] || expected?.defaults?.[role] !== current) throw Error(`${role} changed. Abort and refresh.`)
           const key = `original:${role}`
           const original = before.originals[role]
           if (model) {
             const [base, effort] = model.split("#")
-            if (!Array.isArray(models)) throw Error("Unexpected model catalog: " + Object.keys(result).slice(0,5).join(","))
-            const m = models.find(item => `${item.providerID}/${item.id}` === base &&
-              item.enabled !== false && (!item.type || item.type === "chat"))
-            if (!m) throw Error("Model unavailable")
-            const variants = m.variants?.length ? m.variants.filter(v => !v.disabled && v.enabled !== false).map(v => v.id) : m.capabilities?.reasoning?.effort || []
-            if (effort && !variants.includes(effort)) throw Error("Unsupported reasoning level")
-            if (makeDefault && typeof original !== "string" && entry.model !== model) settings.push([key, entry.model])
+            const candidates = base === "inherit" ? models : models.filter(item => `${item.providerID}/${item.id}` === base)
+            if (!candidates.length && base !== "inherit") throw Error("Model unavailable")
+            if (effort && !candidates.some(m => variants(m).includes(effort))) throw Error("Unsupported reasoning level")
+            if (makeDefault && typeof original !== "string" && current !== model) settings.push([key, current])
           } else if (!makeDefault || before.local[role]) {
             resetRole(role)
             continue
@@ -299,12 +328,15 @@ export default {
           }
           const target = model || original
           if (!makeDefault) {
-            if (target === entry.model) resetRole(role)
+            if (target === current) resetRole(role)
             else local[role] = target
             continue
           }
-          files.push([role, entry, target])
-          if (role === "coordinator") files.push(["Execution", await agent("Execution"), target])
+          // Keep the internal inheritance marker out of OpenCode's model field.
+          settings.push([inheritKey(role), inherited(target) ? target : undefined])
+          const fixed = inherited(target) ? "" : target
+          files.push([role, entry, fixed])
+          if (role === "coordinator") files.push(["Execution", await agent("Execution"), fixed])
         }
         settings.push([overridesKey(sessionID), Object.keys(local).length ? local : undefined])
         if (makeDefault) settings.push([globalDirect, (direct ?? before.direct) || undefined])

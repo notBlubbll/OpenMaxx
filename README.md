@@ -22,6 +22,7 @@ Changes stay in a draft for the selected session in this window. A dot marks eac
 | **Orchestration** | Off removes the delegation tools from subsequent model calls. Turn it back on to restore the workflow. | Current session |
 | **Model picker** | Search by name, ID or provider. Star a model to pin it above recent choices. | Future uses of that role |
 | **Reasoning bar** | Open the same picker and choose a level along the bottom. Click the active level again for the provider default. | Future uses of that role |
+| **Inherit parent model** | Use the adjacent reasoning dropdown to inherit the parent’s level or require an exact variant ID from the enabled chat catalog. | Re-evaluated for each parent at spawn or sync |
 | **Tools** | Expand a role to check individual tool groups. Use **All**, **None** or **Defaults**, then **Save**. Both Research Worker rows share one selection. | Session, or global with Make default |
 | **Reset** | Clear a session override. In default mode, a role without a session override can revert to its original configured model. | One role |
 | **Refresh** | Read the agent files and model catalog again. | Current panel |
@@ -30,7 +31,9 @@ For example, open **Research worker**, search for `savant`, choose **SubQ Savant
 
 **Sync session** keeps the selected parent’s model unchanged. OpenMaxx checks activity again on click and skips idle, completed and archived sessions. Each running child uses its spawning parent’s saved role settings. Roles set to inherit follow their parent’s model. A switch leaves in-flight responses alone, and you can retry failed switches.
 
-Turning off orchestration leaves running children alone. Session settings and the default orchestration switch use OpenCode plugin storage. Model defaults live in the Markdown files.
+For example, set **General → Inherit parent model → high** and save. A parent using `max` will spawn General on the same provider and model with `high`. If that model only offers `xhigh`, OpenMaxx reports the missing `high` variant and stops the spawn or sync. Choose **Inherit parent reasoning** to follow the parent’s level again.
+
+Turning off orchestration leaves running children alone. Session settings, inherited reasoning defaults and the default orchestration switch use OpenCode plugin storage. Fixed model defaults live in the Markdown files.
 
 Tool choices also use plugin storage. Unchecking a group hides the corresponding tools and blocks direct calls. Checking a group leaves OpenCode's existing permissions in force. This controls tool names, not every possible action: for example, Shell can still write files when Edit files is off. Code Mode controls `execute` and its integrations together. Title generation may have no tools available. Keep Delegate enabled for agents that need workers.
 

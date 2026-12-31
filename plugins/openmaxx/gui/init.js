@@ -151,14 +151,14 @@ module.exports = plugin.defineWindow(ctx => {
     })
   }
   const ref = m => `${m.providerID}/${m.id}`
-  function levels(m) {
+  function levels(m, includeDefault = false) {
     if (!m) return []
     const variants = (m.variants || []).filter(v => v.enabled !== false && !v.disabled).map(v => v.id)
-    return [...new Set((variants.length ? variants : m.capabilities?.reasoning?.effort || []).filter(v => v && v !== "default"))]
+    return [...new Set((m.variants?.length ? variants : m.capabilities?.reasoning?.effort || []).filter(v => v && (includeDefault || v !== "default")))]
   }
-  function open(role, base, effort, anchorKey) {
+  function open(role, base, effort, anchorKey, reasoning = false) {
     search.SetText("")
-    picker = { role, base, effort, tab: sessions.Routed() }
+    picker = { role, base, effort, reasoning, tab: sessions.Routed() }
     changed.Fire()
     popup.Open({ id: "models", anchorKey, side: "bottom", align: "start", gap: 5 })
   }
@@ -170,6 +170,27 @@ module.exports = plugin.defineWindow(ctx => {
       if (!p) return null
       const version = `${p.role}:${search.Version()}:${changed.Version()}`
       return view.Memo("picker", version, () => {
+        const inherit = level => {
+          if (p === picker && current(p.tab)) stage(p.role, level ? `inherit#${level}` : "inherit")
+        }
+        if (p.reasoning) {
+          const options = ["", ...Array.from(new Set(catalog.flatMap(m => levels(m, true)))).sort()]
+          return ui.frame({ direction: "col", w: 460, px: 7, py: 7, gap: 5, radius: 8, shadow: "floating", fill: "surface-1" }, [
+            ui.text("Reasoning · exact match required on the parent model", { size: 12, color: "text-weak" }),
+            ui.virtualList({ key: "inherit-options", w: 446, h: Math.min(290, options.length * 29),
+              count: options.length, estimatedRowHeight: 29, version, scrollToIndex: 0,
+              renderRow(i) {
+                const level = options[i], active = level === (p.effort || "")
+                const title = level || "Inherit parent reasoning"
+                return ui.frame({ key: `inherit-level-${level}`, direction: "row", align: "center", h: 29, px: 8, gap: 6,
+                  radius: 5, hover: "surface-hover", fill: active ? "surface-selected" : undefined, focusable: true,
+                  label: title, onPress: view.Handler(() => inherit(level)) }, [
+                  ui.text(title, { size: 13, color: "text-base" }), active && ui.icon("check", { size: 13, color: "icon-base" }),
+                ])
+              },
+            }),
+          ])
+        }
         const query = search.Text().trim().toLowerCase().split(/\s+/)
         const selected = catalog.find(m => ref(m) === p.base)
         const levelsFor = m => levels(m).includes(p.effort) ? p.effort : ""
@@ -208,6 +229,8 @@ module.exports = plugin.defineWindow(ctx => {
             ui.field({ editor: search, key: "search", grow: 1, variant: "bare", placeholder: "Search models",
               onSubmit: view.Handler(() => { if (first) choose(first, levelsFor(first)) }) }),
           ]),
+          query.every(q => "inherit parent model".includes(q)) && ui.button({ key: "inherit-model", text: "Inherit parent model",
+            size: "small", variant: "outline", onPress: view.Handler(() => inherit(p.base ? "" : p.effort)) }),
           rows.length ? ui.virtualList({ key: "results", w, h: Math.min(310, rows.length * 31),
             count: rows.length, estimatedRowHeight: 31, version, scrollToIndex: 0,
             renderRow(i) {
@@ -304,7 +327,8 @@ module.exports = plugin.defineWindow(ctx => {
               const proposed = draft?.changes[role]
               const reset = draft?.makeDefault && !state.local[role] ? state.originals[role] : state.defaults[role]
               const saved = proposed === "" ? reset : proposed ?? (draft?.sync ? draft.expected.defaults[role] : state.models[role])
-              const [base, effort] = (saved ?? defaults[role] ?? "").split("#")
+              const [id, effort] = (saved ?? defaults[role] ?? "").split("#")
+              const base = id === "inherit" ? "" : id
               const model = catalog.find(m => ref(m) === base)
               const name = model?.name || base.slice(base.indexOf("/") + 1) || "Inherit parent model"
               const key = `model-${rowID}`
@@ -325,7 +349,13 @@ module.exports = plugin.defineWindow(ctx => {
               }, [ui.text(blocked.length ? toolsLabel : "Tools", { size: 11, color: "text-base" })]))
               if (!draft?.sync && typeof reset === "string" && reset !== saved && proposed !== "") header.push(button(`reset-${rowID}`, "Reset", () => stage(role, "")))
               const display = base ? `${base.split("/")[0]} / ${name.replace(/Abliterated Value/i, "AV")}  ${label(effort)}` : name
-              const card = [row(header), row([select(key, display, () => open(role, base, effort, key), base || "Choose model")])]
+              const controls = [select(key, display, () => open(role, base, effort, key), base || "Choose model")]
+              if (!base) {
+                const levelKey = `reasoning-${rowID}`
+                controls.push(select(levelKey, effort || "Inherit reasoning", () => open(role, base, effort, levelKey, true),
+                  effort ? `Require exact variant: ${effort}` : "Inherit parent reasoning"))
+              }
+              const card = [row(header), row(controls)]
               if (expanded === rowID) {
                 const set = list => stage("tools", { agent: role, blocked: list })
                 card.push(text("Checked tools follow OpenCode permissions."))

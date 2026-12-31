@@ -60,6 +60,44 @@ async function setup(t) {
   return { hooks, rpc, session: register, store, read: role => readFile(join(dir, `agents/${role}.md`), "utf8") }
 }
 
+test("inherited reasoning follows the live parent, requires an exact variant and survives publishing", async t => {
+  const { rpc, session, hooks, read } = await setup(t)
+  const sessionID = "ses_test"
+  const parent = { id: sessionID, model: { providerID: "demo", id: "org/test", variant: "low" } }
+  const child = { id: "ses_live", parentID: sessionID, agent: "general", model: parent.model, time: { busy: 1 } }
+  session.get = ({ sessionID: id }) => ({ data: id === child.id ? child : parent })
+  session.list = ({ parentID }) => ({ data: parentID === sessionID ? [child] : [] })
+  session.switchModel = ({ model }) => { child.model = model }
+  const save = async (changes, makeDefault = false) => rpc.save({ sessionID, changes, makeDefault, expected: await rpc.state({ sessionID }) })
+  const spawn = async () => {
+    const event = { sessionID, tool: "subagent", input: { agent: "general" } }
+    await hooks["execute.before"](event)
+    return event.input.model
+  }
+  assert.match((await save({ general: "inherit#High" })).error, /Unsupported/)
+  const saved = await save({ general: "inherit#high", title: "inherit#high" })
+  assert.equal(saved.models.general, "inherit#high")
+  assert.equal(await spawn(), "demo/org/test#high")
+  const title = { sessionID, kind: "title" }
+  await hooks["experimental.model.resolve"](title)
+  assert.deepEqual(title.model, { ...parent.model, variant: "high" })
+  const sync = await rpc.sessionModels({ sessionID, running: [child.id], expected: saved.models, apply: true })
+  assert.equal(sync.updated, 1)
+  assert.deepEqual(child.model, title.model)
+  assert.equal(parent.model.variant, "low")
+  await save({}, true)
+  assert.doesNotMatch(await read("general"), /^model:/m)
+  assert.equal((await rpc.state({ sessionID: "ses_other" })).models.general, "inherit#high")
+  assert.equal(await spawn(), "demo/org/test#high")
+  parent.model = { providerID: "demo", id: "plain" }
+  await assert.rejects(spawn(), /demo\/plain has no exact 'high'/)
+  await save({ general: "inherit" })
+  assert.equal(await spawn(), "demo/plain")
+  await save({ general: "" })
+  await save({ general: "" }, true)
+  assert.equal((await rpc.state({ sessionID })).models.general, "")
+})
+
 test("Sync session follows nested role overrides, pagination and inherited models, scoped to the parent", async t => {
   const { rpc, session, store } = await setup(t)
   const sessionID = "ses_root"
@@ -318,6 +356,22 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   await press("sync-session")
   assert.equal(find("sync-session"), undefined)
   assert.deepEqual(child.model, root.model)
+  await press("reasoning-general")
+  assert.ok(find("inherit-level-low"))
+  assert.equal(find("inherit-level-max"), undefined)
+  await press("inherit-level-high")
+  assert.equal(find("reasoning-general").help, "Require exact variant: high")
+  await press("abort")
+  assert.equal(find("reasoning-general").help, "Inherit parent reasoning")
+  await press("model-edit")
+  await press("inherit-model")
+  await press("reasoning-edit")
+  await press("inherit-level-high")
+  await press("save")
+  assert.equal((await rpc.state({ sessionID: "ses_gui" })).models.edit, "inherit#high")
+  await press("reset-edit")
+  await press("save")
+  assert.equal(find("reasoning-edit"), undefined)
   await press("tools-research-worker-linked")
   await press("tool-research-worker-linked-Shell")
   assert.equal(find("tools-research-worker").label, "Tools 5/11")
