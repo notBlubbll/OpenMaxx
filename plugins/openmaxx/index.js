@@ -140,7 +140,12 @@ export default {
     }
     // A role is selected by its spawning parent. Inheriting grandchildren
     // follow the parent's planned model, even when both need a switch.
-    async function sessionModels({ sessionID, apply = false, expected }) {
+    async function sessionModels({ sessionID, running, apply = false, expected }) {
+      // Desktop gets the live process list from /api/session/active. Never
+      // infer activity from historical timestamps alone after a restart.
+      const active = new Set(Array.isArray(running) ? running : [])
+      if (!active.size) return { sessionID, count: 0 }
+      const busy = child => active.has(child.id) && child.time?.busy > (child.time?.idle ?? 0)
       const { models, defaults } = await state({ sessionID })
       if (apply && [...roles].some(role => expected?.[role] !== models[role]))
         throw Error("Configuration changed. Refresh before syncing.")
@@ -158,8 +163,8 @@ export default {
             if (child.parentID !== parent.id || child.time?.archived || seen.has(child.id)) continue
             seen.add(child.id)
             const role = child.agent === "Execution" ? "coordinator" : child.agent
-            const target = roles.has(role) ? (parent.config[role] ? modelRef(parent.config[role]) : parent.model) : child.model
-            if (target && !matches(child.model, target)) changes.push({ sessionID: child.id, model: target })
+            const target = busy(child) && roles.has(role) ? (parent.config[role] ? modelRef(parent.config[role]) : parent.model) : child.model
+            if (target && !matches(child.model, target)) changes.push({ child, model: target })
             const local = await store.get(overridesKey(child.id))
             const config = { ...(local?.followGlobal ? defaults : parent.config) }
             for (const key of Object.keys(local || {})) {
@@ -171,12 +176,19 @@ export default {
         } while (cursor)
       }
       if (!apply) return { sessionID, count: changes.length }
-      let failed = 0
-      for (const change of changes) {
-        try { await ctx.session.switchModel(change) }
+      let failed = 0, updated = 0
+      for (const { child, model } of changes) {
+        try {
+          const result = await ctx.session.get({ sessionID: child.id })
+          const latest = result.data ?? result
+          if (!busy(latest) || latest.time.archived || latest.time.busy !== child.time.busy ||
+              latest.parentID !== child.parentID || latest.agent !== child.agent || matches(latest.model, model)) continue
+          await ctx.session.switchModel({ sessionID: child.id, model })
+          updated++
+        }
         catch { failed++ }
       }
-      return { sessionID, count: failed, updated: changes.length - failed }
+      return { sessionID, count: failed, updated }
     }
     await ctx.session.hook("context", async event => {
       const blocked = await disabled(event.sessionID, event.agent)

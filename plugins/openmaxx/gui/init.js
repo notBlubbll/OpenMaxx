@@ -70,8 +70,13 @@ module.exports = plugin.defineWindow(ctx => {
     syncError = ""
     if (apply) { pending = true; changed.Fire() }
     try {
+      const active = await server.RequestAsync("GET", "/api/session/active", undefined, rpcOptions(tab))
+      if (token !== generation || !current(tab)) return
+      if (!active.ok || !active.json?.data) throw Error("Cannot check running sessions")
+      const running = Object.keys(active.json.data).filter(id => id !== tab.id && active.json.data[id]?.type === "running")
+      if (!running.length) { mismatches = 0; return }
       const result = await server.RpcAsync("openmaxx.panel", "sessionModels",
-        { sessionID: tab.id, apply, ...(apply ? { expected: state.models } : {}) }, rpcOptions(tab))
+        { sessionID: tab.id, running, apply, ...(apply ? { expected: state.models } : {}) }, rpcOptions(tab))
       if (token !== generation || !current(tab)) return
       const next = result.json?.output ?? result.json
       if (next?.error) throw Error(next.error)
@@ -80,7 +85,7 @@ module.exports = plugin.defineWindow(ctx => {
       if (apply && mismatches) syncError = `${mismatches} model changes failed. Retry or refresh.`
       if (apply && !mismatches) queued = true
     } catch (e) {
-      if (token === generation) syncError = String(e)
+      if (token === generation) { mismatches = 0; syncError = String(e) }
     } finally {
       if (token === generation) {
         checking = syncing = false
@@ -237,7 +242,7 @@ module.exports = plugin.defineWindow(ctx => {
     },
   })
   sessions.RoutedChanged.Connect(() => load())
-  for (const name of ["session.created", "session.updated", "session.deleted"]) {
+  for (const name of ["session.created", "session.updated", "session.deleted", "session.status", "session.idle", "session.execution."]) {
     server.OnEvent(name, { allServers: true }).Connect(event => {
       const tab = sessions.Routed()
       if (tab && (!tab.serverId || event.serverId === tab.serverId) &&
@@ -284,7 +289,7 @@ module.exports = plugin.defineWindow(ctx => {
             button("default", draft?.makeDefault ? "✓ Make default" : "Make default", () => stage("makeDefault", !draft?.makeDefault))]))
           rows.push(text(draft?.makeDefault ? "Save publishes these settings for all sessions." : draft?.sync ? "Save replaces session overrides with global defaults." : "Sync loads global defaults into this draft."))
           if (mismatches && !draft) rows.push(row([
-            text(`${mismatches} subagent${mismatches === 1 ? "" : "s"} out of sync`, true), spacer(),
+            text(`${mismatches} running subagent${mismatches === 1 ? "" : "s"} out of sync`, true), spacer(),
             ui.button({ key: "sync-session", text: syncing ? "Syncing…" : "Sync session", size: "small",
               disabled: pending || checking, onPress: handler(() => task.spawn(() => checkModels(tab, true))) }),
           ]))
