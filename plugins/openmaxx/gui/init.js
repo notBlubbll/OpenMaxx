@@ -74,7 +74,7 @@ module.exports = plugin.defineWindow(ctx => {
       const active = await server.RequestAsync("GET", "/api/session/active", undefined, rpcOptions(tab))
       if (token !== generation || !current(tab)) return
       if (!active.ok || !active.json?.data) throw Error("Cannot check running sessions")
-      const running = Object.keys(active.json.data).filter(id => id !== tab.id && active.json.data[id]?.type === "running")
+      const running = Object.keys(active.json.data).filter(id => active.json.data[id]?.type === "running")
       if (!running.length) { mismatches = 0; return }
       const result = await server.RpcAsync("openmaxx.panel", "sessionModels",
         { sessionID: tab.id, running, apply, ...(apply ? { expected: state.models } : {}) }, rpcOptions(tab))
@@ -266,7 +266,7 @@ module.exports = plugin.defineWindow(ctx => {
     },
   })
   sessions.RoutedChanged.Connect(() => load())
-  for (const name of ["session.created", "session.updated", "session.deleted", "session.status", "session.idle", "session.execution."]) {
+  for (const name of ["session.created", "session.updated", "session.deleted", "session.status", "session.idle", "session.execution.", "session.model.selected", "session.agent.selected"]) {
     server.OnEvent(name, { allServers: true }).Connect(event => {
       const tab = sessions.Routed()
       if (tab && (!tab.serverId || event.serverId === tab.serverId) &&

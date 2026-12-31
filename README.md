@@ -19,7 +19,7 @@ Changes stay in a draft for the selected session in this window. A dot marks eac
 | Control | What changes | Scope |
 |---|---|---|
 | **Sync ↓** | Replace the draft with the latest global settings. Save to clear session overrides, or Abort to keep the previously saved session settings. | Global → session |
-| **Sync session** | Appears when running subagents differ from saved models or reasoning levels. Save or abort any draft first. Click to switch mismatched subagents on their next model call. | Running descendants of the selected session only |
+| **Sync session** | Appears when running subagents differ from saved models or reasoning levels. Save or abort any draft first. Click to switch mismatched subagents on their next model call. | Running subagents in the current main session, including the one you’re viewing |
 | **Make default** | Select this before Save to publish the session's models, reasoning and orchestration setting as defaults. Other sessions keep explicit overrides. | Session → global |
 | **Orchestration** | Off removes the delegation tools from subsequent model calls. Turn it back on to restore the workflow. | Current session |
 | **Model picker** | Search by name, ID or provider. Star a model to pin it above recent choices. | Future uses of that role |
@@ -31,7 +31,7 @@ Changes stay in a draft for the selected session in this window. A dot marks eac
 
 For example, open **Research worker**, search for `savant`, choose **SubQ Savant 1.5**, select **low**, then click **Save**. New workers launched from the session or its children use the override. To reuse it globally, click **Make default → Save**. The plugin writes `model: "subq/subq-savant-1.5#low"` in `agents/research-worker.md` and reloads the agent registry. The prompt body and shared `AGENTS.md` stay intact.
 
-**Sync session** keeps the selected parent’s model unchanged. OpenMaxx checks activity again on click and skips idle, completed and archived sessions. Each running child uses its spawning parent’s saved role settings. Roles set to inherit follow their parent’s model. A switch leaves in-flight responses alone, and you can retry failed switches.
+**Sync session** keeps the main session’s model unchanged. Even from a nested agent, it checks the entire main session tree. OpenMaxx checks activity again on click and skips idle, completed and archived sessions. The open agent uses the settings shown in the panel. Other agents use their spawning parent’s saved role settings. Roles set to inherit follow their parent’s model. A switch leaves in-flight responses alone, and you can retry failed switches.
 
 For example, set **General → Inherit parent model → high** and save. A parent using `max` will spawn General on the same provider and model with `high`. If that model only offers `xhigh`, OpenMaxx reports the missing `high` variant and stops the spawn or sync. Choose **Inherit parent reasoning** to follow the parent’s level again.
 

@@ -98,6 +98,33 @@ test("inherited reasoning follows the live parent, requires an exact variant and
   assert.equal((await rpc.state({ sessionID })).models.general, "")
 })
 
+test("viewing a nested Coordinator syncs that worker and running siblings but never the main session", async t => {
+  const { rpc, session, store } = await setup(t)
+  const model = { providerID: "demo", id: "org/test", variant: "low" }
+  const make = (id, parentID, agent) => ({ id, parentID, agent, model, time: { busy: 10 } })
+  const main = make("ses_main", undefined, "general")
+  const process = make("ses_process", main.id, "process")
+  process.time.idle = 12
+  const coord = make("ses_coord", process.id, "coordinator")
+  const sibling = make("ses_sibling", process.id, "edit")
+  const other = make("ses_other", "ses_elsewhere", "edit")
+  const tree = [main, process, coord, sibling, other]
+  session.get = ({ sessionID }) => ({ data: tree.find(s => s.id === sessionID) })
+  session.list = ({ parentID }) => ({ data: tree.filter(s => s.parentID === parentID) })
+  store.set("roles:ses_main", { edit: "demo/plain", general: "demo/plain" })
+  store.set("roles:ses_coord", { coordinator: "demo/org/test#high" })
+  const calls = []
+  session.switchModel = input => { calls.push(input) }
+  const input = { sessionID: coord.id, running: [main.id, coord.id, sibling.id, other.id] }
+  const { models } = await rpc.state(input)
+  assert.equal((await rpc.sessionModels(input)).count, 2)
+  assert.equal((await rpc.sessionModels({ ...input, apply: true, expected: models })).updated, 2)
+  assert.deepEqual(calls, [
+    { sessionID: coord.id, model: { ...model, variant: "high" } },
+    { sessionID: sibling.id, model: { providerID: "demo", id: "plain" } },
+  ])
+})
+
 test("Sync session follows nested role overrides, pagination and inherited models, scoped to the parent", async t => {
   const { rpc, session, store } = await setup(t)
   const sessionID = "ses_root"
@@ -311,7 +338,7 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   const services = {
     Popover: { Open() { visible = true }, Close() { visible = false } },
     Store: { Value: (_, value) => ({ Get: () => value, Set: v => { value = v }, Version: () => JSON.stringify(value) }) },
-    Sessions: { Routed: () => ({ id: "ses_gui" }), RoutedChanged: { Connect() {} } },
+    Sessions: { Routed: () => ({ id: "ses_gui" }), RoutedChanged: { Connect(fn) { events.route = fn } } },
     Server: {
       OnEvent: name => ({ Connect: fn => { events[name] = fn } }),
       RpcAsync: async (_, name, input) => ({ ok: true, json: { output: await rpc[name](input) } }),
@@ -364,12 +391,18 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   await press("sync-session")
   assert.equal(find("sync-session"), undefined)
   assert.equal(child.model.variant, "high")
+  // Open the running child directly, with no other active sessions.
+  services.Sessions.Routed = () => ({ id: child.id })
   active[child.id] = { type: "running" }
-  events["session.status"]({})
+  events.route()
   await Promise.all(jobs)
+  assert.equal(find("sync-session").text, "Sync session")
   await press("sync-session")
   assert.equal(find("sync-session"), undefined)
   assert.deepEqual(child.model, root.model)
+  services.Sessions.Routed = () => ({ id: root.id })
+  events.route()
+  await Promise.all(jobs)
   await press("reasoning-general")
   assert.ok(find("inherit-level-low"))
   assert.equal(find("inherit-level-max"), undefined)

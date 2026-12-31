@@ -191,10 +191,23 @@ export default {
       if (apply && [...roles].some(role => expected?.[role] !== models[role]))
         throw Error("Configuration changed. Refresh before syncing.")
       const result = await ctx.session.get({ sessionID })
-      const root = result.data ?? result
+      let root = result.data ?? result
       if (root.id !== sessionID || root.time?.archived) throw Error("Select an active session")
-      const seen = new Set([sessionID])
-      const queue = [{ id: sessionID, model: root.model, config: models }]
+      // Desktop can route directly to a running worker. Only the actual
+      // main session is exempt from model changes.
+      const path = new Set([sessionID])
+      while (root.parentID) {
+        const id = root.parentID
+        if (path.has(id)) throw Error("Invalid session ancestry")
+        path.add(id)
+        const parent = await ctx.session.get({ sessionID: id })
+        root = parent.data ?? parent
+        if (root.id !== id || root.time?.archived) throw Error("Cannot resolve main session")
+      }
+      if (active.size === 1 && active.has(root.id)) return { sessionID, count: 0 }
+      const seen = new Set([root.id])
+      const config = root.id === sessionID ? models : { ...defaults, ...await overrides(root.id) }
+      const queue = [{ id: root.id, model: root.model, config }]
       const changes = []
       let registry
       const getModels = () => registry ??= catalog()
@@ -206,7 +219,8 @@ export default {
             if (child.parentID !== parent.id || child.time?.archived || seen.has(child.id)) continue
             seen.add(child.id)
             const role = child.agent === "Execution" ? "coordinator" : child.agent
-            const target = busy(child) && roles.has(role) ? await resolve(parent.config[role], parent.model, getModels) : child.model
+            const setting = child.id === sessionID ? models[role] : parent.config[role]
+            const target = busy(child) && roles.has(role) ? await resolve(setting, parent.model, getModels) : child.model
             if (target && !matches(child.model, target)) changes.push({ child, model: target })
             const local = await store.get(overridesKey(child.id))
             const config = { ...(local?.followGlobal ? defaults : parent.config) }
