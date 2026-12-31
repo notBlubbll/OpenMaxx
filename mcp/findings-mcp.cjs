@@ -9,9 +9,9 @@
 const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
-const BUN_EXE = "C:\\Users\\User\\.bun\\bin\\bun.exe";
-const MIND_TS = "C:\\Users\\User\\Documents\\mind\\src\\mind.ts";
-const MIND_REPO = "C:\\Users\\User\\Documents\\mind";
+const BUN_EXE = process.env.BUN_EXE || "bun";
+const MIND_REPO = process.env.MIND_REPO;
+const MIND_TS = MIND_REPO && path.join(MIND_REPO, "src", "mind.ts");
 
 const BUILD = "2026-09-09a";                      // T1: build stamp (stale-server detection)
 const MAX_STDIN_LINE = 8 * 1024 * 1024;            // T8: 8 MB stdin line cap
@@ -92,16 +92,16 @@ function mindErrA(r) {
 
 async function mindMirror(p, body, extraTags, spaceOverride, skip) {
   try {
-    if (skip === true) return;
+    if (skip === true || !MIND_TS || !fs.existsSync(MIND_TS)) return;
     // T9: MIND_MIRROR disable values, case-insensitive: 0/false/off/no
     const mmv = String(process.env.MIND_MIRROR || "").trim().toLowerCase();
     if (["0", "false", "off", "no"].indexOf(mmv) >= 0) return;
     if (!String(p).toLowerCase().includes(".opencode-findings")) return;
     const pLower = String(p).toLowerCase();
-    const idx = pLower.lastIndexOf("\\.opencode-findings");
+    const idx = pLower.lastIndexOf(path.sep + ".opencode-findings");
     let proj = "project";
     if (idx > 2) {
-      const segs = String(p).slice(0, idx).split("\\");
+      const segs = String(p).slice(0, idx).split(path.sep);
       proj = segs[segs.length - 1] || "project";
     }
     const space = spaceOverride || ("projects/" + proj);
@@ -147,21 +147,12 @@ function doWrite(args) {
     const gotKeys = Object.keys(low).join(",");
     return { text: stamp("ERROR: no path alias found (got keys: " + gotKeys + ") \u2014 use path (absolute, containing .opencode-findings)"), isError: true };
   }
-  p = String(p).trim().replace(/\//g, "\\").replace(/\\+/g, "\\");
-  // T3: absolute path required (drive letter or UNC); relative would land in the server cwd
-  if (!/^\\\\/.test(p) && !/^[A-Za-z]:\\/.test(p)) {
-    return { text: stamp("ERROR: path must be absolute (drive letter like C:\\... or UNC \\\\server\\share) \u2014 relative paths would land in the server process cwd, not your project; got relative: " + p), isError: true };
+  p = path.normalize(String(p).trim());
+  if (!path.isAbsolute(p) || (process.platform === "win32" && path.parse(p).root === "\\")) {
+    return { text: stamp("ERROR: path must be absolute"), isError: true };
   }
-  // T3: case-insensitive .opencode-findings gate (aligned with the mirror gate)
-  if (!p.toLowerCase().includes(".opencode-findings")) {
-    return { text: stamp("ERROR: path must contain .opencode-findings, got: " + p), isError: true };
-  }
-  // T3: segment-boundary miss -> auto-promote into the nearest clean .opencode-findings segment under the same root
-  let corrected = false;
-  const segs = p.split("\\");
-  if (segs.findIndex((s) => s.toLowerCase() === ".opencode-findings") === -1) {
-    const badIdx = segs.findIndex((s) => s.toLowerCase().includes(".opencode-findings"));
-    if (badIdx >= 0) { segs[badIdx] = ".opencode-findings"; p = segs.join("\\"); corrected = true; }
+  if (!path.dirname(p).split(path.sep).includes(".opencode-findings")) {
+    return { text: stamp("ERROR: path must be inside .opencode-findings"), isError: true };
   }
   // T5/T6: body
   const bi = bodyInfo(args);
@@ -170,7 +161,7 @@ function doWrite(args) {
   const body = bi.value;
   // T7: idempotency — same absolute path written <60s ago by this process -> echo, do not rewrite
   const now = Date.now();
-  const key = p.toLowerCase();
+  const key = process.platform === "win32" ? p.toLowerCase() : p;
   const last = lastWrite.get(key);
   if (last !== undefined && now - last < IDEMPOTENCY_MS) {
     return { text: "ALREADY WRITTEN (unchanged): " + p + " [v" + BUILD + "] \u2014 SUCCESS - do not rewrite this file"
@@ -186,14 +177,13 @@ function doWrite(args) {
     const mirrorRaw = low["mirror"] !== undefined ? low["mirror"] : low["nomirror"];
     const skip = [false, "false", "0", "no", "off"].indexOf(String(mirrorRaw === undefined ? "" : mirrorRaw).toLowerCase()) >= 0;
     mindMirror(p, body, tagsArg, spaceArg, skip); // T9: async, fire-and-forget — never blocks the reply
-    const note = corrected ? " [corrected segment to .opencode-findings]" : "";
     // v2026-09-17c: "force" phrasing removed — prescribing an exact final
     // message made muse-family models stall (they'd refuse, overthink, or
     // return empty instead of complying). The tool now simply REPORTS the
     // write result and includes the path plainly; returning the path in the
     // final message stays the agent's prompt-level job (agent md files carry
     // the FINAL MESSAGE IS MANDATORY guard).
-    return { text: stamp("WRITTEN: " + p + note + " (" + Buffer.byteLength(body, "utf8") + " bytes)"
+    return { text: stamp("WRITTEN: " + p + " (" + Buffer.byteLength(body, "utf8") + " bytes)"
       + "\nFindings file path: " + p
       + "\nReminder: your final message should be just this path followed by a one-line summary."), isError: false };
   } catch (e) {

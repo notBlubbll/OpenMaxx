@@ -73,10 +73,10 @@ AV means *Abliterated Value*. `Execution` is the legacy name for `coordinator`; 
 Use OpenCode V2 with Desktop plugin support and Node.js. Back up your global OpenCode configuration first. The default directory is `~/.config/opencode` (`%USERPROFILE%\.config\opencode` on Windows).
 
 > [!IMPORTANT]
-> The repository's full `opencode.json` is a historical configuration example. It includes machine-specific paths, provider placeholders and broad permissions. **Merge only the settings you need.** Keep your existing permissions and credentials.
+> Merge [opencode.example.json](opencode.example.json) into your global `opencode.json`. Replace `C:/Users/YOU/...` with the actual absolute path. Keep existing plugins, permissions and credentials. OpenMaxx uses OpenCode's built-in plugin host and Node's standard library; no `npm install` is required.
 
 1. Copy the [agent files](agents/) into the global `agents/` directory. Merge the **OpenMaxx delegation** section of [AGENTS.md](AGENTS.md) into your global `AGENTS.md`. Remove duplicate JSON definitions for these roles and old instructions that force one model on every child.
-2. Connect SubQ and your primary provider in OpenCode. For the supplied Coralbricks IDs, set up [coralbricks-proxy](https://github.com/notBlubbll/coralbricks-proxy) on `127.0.0.1:17332` and merge `provider.coralbricks` from the example. Alternatively, select models you already have access to.
+2. Connect SubQ and your primary provider in OpenCode. For the supplied Coralbricks IDs, set up [coralbricks-proxy](https://github.com/notBlubbll/coralbricks-proxy) on `127.0.0.1:17332` and merge `providers.coralbricks` from the example if needed. Alternatively, select models you already have access to.
 3. Copy [plugins/openmaxx](plugins/openmaxx/) into your global `plugins/` directory and [findings-mcp.cjs](mcp/findings-mcp.cjs) into `mcp/`. Merge these entries into your configuration, replacing the example paths with absolute paths on the machine running OpenCode:
 
 ```json
@@ -96,6 +96,10 @@ Use OpenCode V2 with Desktop plugin support and Node.js. Back up your global Ope
 ```
 
 4. Run `/reload`, open a session and check the sidebar. Try **“Trace where the app loads its configuration. Include file and line references. Make no changes.”** Compare the session tree with orchestration on and off.
+
+Reports are local by default. To enable the optional Mind mirror, set `MIND_REPO` to the Mind checkout containing `src/mind.ts` and make Bun available on `PATH` or set `BUN_EXE`.
+
+**Upgrading an older install?** The [previous snapshot](https://github.com/notBlubbll/OpenMaxx/tree/9b23851efd7eefdba79fddb529680b37fcd6981f) contains the standalone provider bridges, tool workarounds, Mind automation and old CLI settings. OpenMaxx itself does not depend on them. Keep any that your other workflows use.
 
 ## Troubleshooting
 

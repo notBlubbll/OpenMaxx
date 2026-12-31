@@ -1,7 +1,0 @@
-{
-  "type": "module",
-  "dependencies": {
-    "@opencode-ai/plugin": "1.14.31",
-    "opencode-muse-auth": "^0.1.1"
-  }
-}

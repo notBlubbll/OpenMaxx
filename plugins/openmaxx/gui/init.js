@@ -246,10 +246,16 @@ module.exports = plugin.defineWindow(ctx => {
               const blocked = draft?.toolChanges?.[role] ?? (draft?.sync ? draft.expected.defaultTools : state.tools)?.[role] ?? []
               const dirty = saved !== state.models[role] || JSON.stringify(blocked) !== JSON.stringify(state.tools?.[role] || [])
               const header = [text((dirty ? "• " : "") + title, true), text("· " + description), spacer()]
-              header.push(button(`tools-${rowID}`, `Tools ${names.length - blocked.length}/${names.length}`, () => {
-                expanded = expanded === rowID ? "" : rowID
-                changed.Fire()
-              }))
+              const toolsLabel = `Tools ${names.length - blocked.length}/${names.length}`
+              header.push(ui.frame({
+                key: `tools-${rowID}`, role: "button", focusable: true, disabled: pending,
+                label: toolsLabel, help: `${title} · ${toolsLabel}`, h: 19, px: 5, radius: 4, center: true,
+                fill: expanded === rowID ? "surface-selected" : "surface-2", hover: "surface-hover",
+                onPress: handler(() => {
+                  expanded = expanded === rowID ? "" : rowID
+                  changed.Fire()
+                }),
+              }, [ui.text(blocked.length ? toolsLabel : "Tools", { size: 11, color: "text-base" })]))
               if (!draft?.sync && typeof reset === "string" && reset !== saved && proposed !== "") header.push(button(`reset-${rowID}`, "Reset", () => stage(role, "")))
               const display = base ? `${base.split("/")[0]} / ${name.replace(/Abliterated Value/i, "AV")}  ${label(effort)}` : name
               const card = [row(header), row([select(key, display, () => open(role, base, effort, key), base || "Choose model")])]

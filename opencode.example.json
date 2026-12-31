@@ -1,0 +1,50 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["./plugins/openmaxx"],
+  "experimental": { "subagent_depth": 4 },
+  "mcp": {
+    "servers": {
+      "write": {
+        "type": "local",
+        "command": ["node", "C:/Users/YOU/.config/opencode/mcp/findings-mcp.cjs"],
+        "codemode": false
+      }
+    }
+  },
+  "providers": {
+    "coralbricks": {
+      "name": "Coralbricks",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": { "baseURL": "http://127.0.0.1:17332/v1", "apiKey": "pool" },
+      "models": {
+        "coralbricks/qwen4-35b-a3b-abliterated-value": {
+          "name": "Qwen4 35B A3B AV",
+          "capabilities": { "tools": true },
+          "variants": [
+            { "id": "low", "settings": { "reasoningEffort": "low" } },
+            { "id": "high", "settings": { "reasoningEffort": "high" } },
+            { "id": "max", "settings": { "reasoningEffort": "max" } }
+          ]
+        },
+        "coralbricks/deepseek-v4.1-flash-abliterated-value": {
+          "name": "DeepSeek V4.1 Flash AV",
+          "capabilities": { "tools": true },
+          "variants": [
+            { "id": "low", "settings": { "reasoningEffort": "low" } },
+            { "id": "high", "settings": { "reasoningEffort": "high" } },
+            { "id": "max", "settings": { "reasoningEffort": "max" } }
+          ]
+        },
+        "coralbricks/glm-5.4-abliterated-value": {
+          "name": "GLM 5.4 AV",
+          "capabilities": { "tools": true },
+          "variants": [
+            { "id": "low", "settings": { "reasoningEffort": "low" } },
+            { "id": "high", "settings": { "reasoningEffort": "high" } },
+            { "id": "max", "settings": { "reasoningEffort": "max" } }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -4,7 +4,35 @@ import { cp, mkdtemp, readFile, rm } from "node:fs/promises"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import vm from "node:vm"
+import { spawnSync } from "node:child_process"
+import { fileURLToPath } from "node:url"
 import plugin from "../plugins/openmaxx/index.js"
+
+test("the example resolves the Desktop plugin, worker models and local findings tool", async t => {
+  const config = JSON.parse(await readFile(new URL("../opencode.example.json", import.meta.url), "utf8"))
+  const base = new URL(`../${config.plugins[0]}/`, import.meta.url)
+  const pkg = JSON.parse(await readFile(new URL("package.json", base), "utf8"))
+  for (const entry of Object.values(pkg.exports)) await readFile(new URL(entry, base))
+  for (const role of ["process", "detective", "coordinator", "title"]) {
+    const body = await readFile(new URL(`../agents/${role}.md`, import.meta.url), "utf8")
+    const [, id, level] = body.match(/^model: "coralbricks\/([^#"]+)(?:#([^"]+))?"/m)
+    const model = config.providers.coralbricks.models[id]
+    assert.ok(model && (!level || model.variants.some(v => v.id === level)))
+  }
+  const dir = await mkdtemp(join(tmpdir(), "openmaxx-report-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const file = join(dir, ".opencode-findings", "test.md")
+  const script = fileURLToPath(new URL("../mcp/findings-mcp.cjs", import.meta.url))
+  const input = [file, join(dir, "outside.md")].map((path, id) => JSON.stringify({
+    jsonrpc: "2.0", id: id + 1, method: "tools/call", params: { name: "findings", arguments: { path, body: "test" } },
+  })).join("\n") + "\n"
+  const run = spawnSync(process.execPath, [script], { input, encoding: "utf8", env: { ...process.env, MIND_REPO: "" } })
+  assert.equal(run.status, 0, run.stderr)
+  const replies = run.stdout.trim().split("\n").map(line => JSON.parse(line))
+  assert.match(replies[0].result.content[0].text, /^WRITTEN:/)
+  assert.equal(replies[1].result.isError, true)
+  assert.equal(await readFile(file, "utf8"), "test")
+})
 
 const catalog = [
   { providerID: "demo", id: "org/test", name: "Test", variants: [{ id: "high" }, { id: "low" }] },
@@ -172,16 +200,17 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   await Promise.all(jobs)
   await press("tools-research-worker-linked")
   await press("tool-research-worker-linked-Shell")
-  assert.equal(find("tools-research-worker").text, "Tools 10/11")
+  assert.equal(find("tools-research-worker").label, "Tools 10/11")
   await press("abort")
-  assert.equal(find("tools-research-worker").text, "Tools 11/11")
+  assert.equal(find("tools-research-worker").label, "Tools 11/11")
+  assert.equal(find("tools-research-worker").h, 19)
   await press("tools-edit")
   await press("none-edit")
   await press("save")
-  assert.equal(find("tools-edit").text, "Tools 0/11")
+  assert.equal(find("tools-edit").label, "Tools 0/11")
   await press("defaults-edit")
   await press("save")
-  assert.equal(find("tools-edit").text, "Tools 11/11")
+  assert.equal(find("tools-edit").label, "Tools 11/11")
   await press("model-research-worker-linked")
   await press("demo/plain")
   assert.equal(find("model-research-worker").help, "demo/plain")
