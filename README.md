@@ -10,19 +10,21 @@ OpenMaxx pairs a set of Markdown agents with an OpenCode Desktop sidebar. You ca
 
 Open **OpenMaxx** in the sidebar or run **OpenMaxx: Agent models** from the command palette.
 
-Changes stay in a draft for the selected session in this window. A dot marks each edited role. **Save** applies the whole draft, including resets and the orchestration switch. **Abort** discards it. Switching sessions keeps each draft separate until you close the window. Favorites and recent choices are picker preferences and update immediately.
+Changes stay in a draft for the selected session in this window. A dot marks each edited role. **Save** applies the draft to this session. **Abort** discards it. Switching sessions keeps each draft separate until you close the window. Favorites and recent choices update immediately.
 
 | Control | What changes | Scope |
 |---|---|---|
+| **Sync ↓** | Replace the draft with the latest global settings. Save to clear session overrides, or Abort to keep the previously saved session settings. | Global → session |
+| **Make default** | Select this before Save to publish the session's models, reasoning and orchestration setting as defaults. Other sessions keep explicit overrides. | Session → global |
 | **Orchestration** | Off removes the delegation tools from subsequent model calls. Turn it back on to restore the workflow. | Current session |
 | **Model picker** | Search by name, ID or provider. Star a model to pin it above recent choices. | Future uses of that role |
 | **Reasoning bar** | Open the same picker and choose a level along the bottom. Click the active level again for the provider default. | Future uses of that role |
-| **Reset** | Restore the model in use before the first sidebar change. | One role |
+| **Reset** | Clear a session override. In default mode, a role without a session override can revert to its original configured model. | One role |
 | **Refresh** | Read the agent files and model catalog again. | Current panel |
 
-For example, open **Research worker**, search for `savant`, choose **SubQ Savant 1.5**, select **low**, then click **Save**. The plugin writes `model: "subq/subq-savant-1.5#low"` in `agents/research-worker.md` and reloads the agent registry. The prompt body and shared `AGENTS.md` stay intact. Switching models keeps the previous level only if the new model offers it.
+For example, open **Research worker**, search for `savant`, choose **SubQ Savant 1.5**, select **low**, then click **Save**. New workers launched from the session or its children use the override. To reuse it globally, click **Make default → Save**. The plugin writes `model: "subq/subq-savant-1.5#low"` in `agents/research-worker.md` and reloads the agent registry. The prompt body and shared `AGENTS.md` stay intact.
 
-Turning off orchestration leaves running children alone. It does not change model assignments or turn off delegation in other sessions.
+Turning off orchestration leaves running children alone. Session settings and the default orchestration switch use OpenCode plugin storage. Model defaults live in the Markdown files.
 
 ## How a task moves through OpenMaxx
 

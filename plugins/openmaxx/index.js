@@ -8,6 +8,8 @@ const obj = { type: "object", additionalProperties: true }
 const method = { input: obj, output: obj }
 const rpc = { id: "openmaxx.panel", events: {}, methods: { state: method, save: method } }
 const directKey = id => `direct:${id}`
+const overridesKey = id => `roles:${id}`
+const globalDirect = "default:direct"
 const folder = () => join(process.env.OPENCODE_CONFIG_DIR || join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "opencode"), "agents")
 
 async function agent(role) {
@@ -51,6 +53,28 @@ export default {
         })
       }
     })
+    const parents = new Map()
+    async function overrides(sessionID) {
+      const merged = {}
+      let id = sessionID
+      for (let depth = 0; id && depth <= 4; depth++) {
+        const values = await store.get(overridesKey(id))
+        for (const [role, value] of Object.entries(values || {})) {
+          if (roles.has(role) && !(role in merged)) merged[role] = value
+        }
+        if (values?.followGlobal) break
+        if (!parents.has(id)) {
+          try {
+            const result = await ctx.session.get({ sessionID: id })
+            const info = result.data ?? result
+            parents.set(id, info.parentID || info.parentId || null)
+          } catch { break }
+        }
+        id = parents.get(id)
+      }
+      return Object.fromEntries(Object.entries(merged).filter(([, value]) => value))
+    }
+    const isDirect = async id => (await store.get(directKey(id))) ?? !!await store.get(globalDirect)
     async function state({ sessionID }) {
       if (!/^ses_[\w-]+$/.test(sessionID)) throw Error("Select an active session")
       const models = {}, originals = {}
@@ -59,23 +83,52 @@ export default {
         const original = await store.get(`original:${role}`)
         if (typeof original === "string") originals[role] = original
       }
-      return { sessionID, direct: !!await store.get(directKey(sessionID)), models, originals }
+      const local = await overrides(sessionID)
+      return { sessionID, direct: await isDirect(sessionID), defaultDirect: !!await store.get(globalDirect),
+        defaults: models, models: { ...models, ...local }, originals, local }
     }
     await ctx.session.hook("context", async event => {
-      if (!await store.get(directKey(event.sessionID))) return
+      if (!await isDirect(event.sessionID)) return
       delete event.tools.subagent
       delete event.tools.task
       event.system.push({ type: "text", text: "OpenMaxx is OFF for this session. Perform work directly. Skip all delegation instructions and do not create child sessions." })
     })
     await ctx.tool.hook("execute.before", async event => {
       if (!["subagent", "task"].includes(event.tool)) return
-      if (await store.get(directKey(event.sessionID))) throw Error("OpenMaxx is off for this session. Work directly.")
+      if (await isDirect(event.sessionID)) throw Error("OpenMaxx is off for this session. Work directly.")
+      const input = event.input || {}
+      if (input.sessionID || input.model) return
+      const role = input.agent === "Execution" ? "coordinator" : input.agent
+      if (!roles.has(role)) return
+      const model = (await overrides(event.sessionID))[role]
+      if (model) event.input = { ...input, model }
+    })
+    await ctx.session.hook("experimental.model.resolve", async event => {
+      if (event.kind !== "title") return
+      const model = (await overrides(event.sessionID)).title
+      if (!model) return
+      const [base, variant] = model.split("#")
+      const slash = base.indexOf("/")
+      event.model = { providerID: base.slice(0, slash), id: base.slice(slash + 1), ...(variant ? { variant } : {}) }
     })
     let saving = false
     async function apply(input) {
-        const { sessionID, changes = {}, direct, expected } = input
+        const { sessionID, direct, expected, makeDefault = false, sync = false } = input
+        if (typeof makeDefault !== "boolean" || typeof sync !== "boolean" || (sync && makeDefault)) throw Error("Invalid save scope")
         const before = await state({ sessionID })
-        if (typeof direct === "boolean" && expected?.direct !== before.direct) throw Error("Session changed. Abort and refresh.")
+        if ((typeof direct === "boolean" || makeDefault || sync) && expected?.direct !== before.direct) throw Error("Session changed. Abort and refresh.")
+        if (makeDefault || sync) {
+          if (before.defaultDirect !== expected.defaultDirect || [...roles].some(role =>
+            before.models[role] !== expected.models?.[role] || before.defaults[role] !== expected.defaults?.[role]))
+            throw Error("Defaults or session changed. Abort and refresh.")
+        }
+        const changes = { ...(makeDefault ? before.local : {}), ...input.changes }
+        const child = parents.get(sessionID)
+        const local = sync || makeDefault ? (child ? { followGlobal: true } : {}) : { ...await store.get(overridesKey(sessionID)) }
+        const resetRole = role => {
+          if (child && !local.followGlobal) local[role] = ""
+          else delete local[role]
+        }
         const files = [], settings = []
         const result = Object.keys(changes).length ? await ctx.model.list() : []
         const models = result.data ?? result.models ?? result
@@ -83,7 +136,7 @@ export default {
           if (!roles.has(role) || typeof model !== "string" || model.length > 300 ||
               (model && !/^[^/\s#]+\/[^\s#]+(#[^\s#]+)?$/.test(model))) throw Error("Invalid role or model")
           const entry = await agent(role)
-          if (expected?.models?.[role] !== entry.model) throw Error(`${role} changed. Abort and refresh.`)
+          if (expected?.models?.[role] !== before.models[role] || expected?.defaults?.[role] !== entry.model) throw Error(`${role} changed. Abort and refresh.`)
           const key = `original:${role}`
           const original = before.originals[role]
           if (model) {
@@ -94,16 +147,28 @@ export default {
             if (!m) throw Error("Model unavailable")
             const variants = m.variants?.length ? m.variants.filter(v => !v.disabled && v.enabled !== false).map(v => v.id) : m.capabilities?.reasoning?.effort || []
             if (effort && !variants.includes(effort)) throw Error("Unsupported reasoning level")
-            if (typeof original !== "string") settings.push([key, entry.model])
+            if (makeDefault && typeof original !== "string" && entry.model !== model) settings.push([key, entry.model])
+          } else if (!makeDefault || before.local[role]) {
+            resetRole(role)
+            continue
           } else {
             if (typeof original !== "string" || original !== expected?.originals?.[role]) throw Error("Reset target changed. Abort and refresh.")
             settings.push([key, undefined])
           }
           const target = model || original
+          if (!makeDefault) {
+            if (target === entry.model) resetRole(role)
+            else local[role] = target
+            continue
+          }
           files.push([role, entry, target])
           if (role === "coordinator") files.push(["Execution", await agent("Execution"), target])
         }
-        if (typeof direct === "boolean") settings.push([directKey(sessionID), direct || undefined])
+        settings.push([overridesKey(sessionID), Object.keys(local).length ? local : undefined])
+        if (makeDefault) settings.push([globalDirect, (direct ?? before.direct) || undefined])
+        if (makeDefault || sync || typeof direct === "boolean") {
+          settings.push([directKey(sessionID), makeDefault || direct === before.defaultDirect ? undefined : direct])
+        }
         const undo = []
         const set = (key, value) => value === undefined ? store.remove(key) : store.set(key, value)
         try {

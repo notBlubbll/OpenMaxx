@@ -22,6 +22,7 @@ async function setup(t) {
   await cp(new URL("../agents", import.meta.url), join(dir, "agents"), { recursive: true })
   const hooks = {}, store = new Map()
   const register = { hook: (key, fn) => { hooks[key] = fn } }
+  register.get = ({ sessionID }) => ({ data: { parentID: sessionID === "ses_child" ? "ses_test" : null } })
   let rpc
   await plugin.setup({
     storage: { get: k => store.get(k), set: (k,v) => store.set(k,v), remove: k => store.delete(k) },
@@ -50,7 +51,7 @@ test("save, validate, sync alias and restore Markdown", async t => {
   const { read, rpc } = await setup(t)
   for (const role of ["process", "general", "coordinator", "title"]) {
     const before = await read(role)
-    const change = async model => rpc.save({sessionID:"ses_test", changes: { [role]: model }, expected: await rpc.state({ sessionID: "ses_test" })})
+    const change = async model => rpc.save({sessionID:"ses_test", makeDefault: true, changes: { [role]: model }, expected: await rpc.state({ sessionID: "ses_test" })})
     assert.match((await change("demo/org/test#max")).error, /Unsupported/)
     assert.match((await change("demo/missing")).error, /unavailable/)
     await change("demo/org/test#high")
@@ -66,13 +67,41 @@ test("validate the entire draft before writing and reject stale edits", async t 
   const sessionID = "ses_test"
   const expected = await rpc.state({ sessionID })
   const before = await read("edit")
-  const save = changes => rpc.save({ sessionID, expected, changes, direct: true })
+  const save = changes => rpc.save({ sessionID, expected, changes, direct: true, makeDefault: true })
   assert.ok((await save({ edit: "demo/plain", research: "demo/plain#invalid" })).error)
   assert.equal(await read("edit"), before)
   assert.equal((await rpc.state({sessionID})).direct, false)
   assert.equal((await save({ edit: "demo/plain", general: "demo/org/test#high" })).direct, true)
   assert.ok((await rpc.save({ sessionID, expected, changes: { edit: "demo/org/test" } })).error)
   assert.match(await read("edit"), /demo\/plain/)
+})
+
+test("session overrides reach nested spawns, Sync clears them and Make default publishes them", async t => {
+  const { rpc, hooks, read } = await setup(t)
+  const sessionID = "ses_test"
+  const save = async input => rpc.save({ sessionID, expected: await rpc.state({ sessionID }), ...input })
+  const spawn = async id => {
+    const event = { sessionID: id, tool: "subagent", input: { agent: "edit" } }
+    await hooks["execute.before"](event)
+    return event.input.model
+  }
+  const before = await read("edit")
+  const changes = { edit: "demo/org/test#low", title: "demo/plain" }
+  await save({ changes })
+  assert.equal(await spawn("ses_child"), changes.edit)
+  assert.equal(await spawn("ses_other"), undefined)
+  const title = { sessionID, kind: "title" }
+  await hooks["experimental.model.resolve"](title)
+  assert.deepEqual(title.model, { providerID: "demo", id: "plain" })
+  assert.equal(await read("edit"), before)
+  await save({ sync: true })
+  assert.equal(await spawn("ses_child"), undefined)
+  await save({ changes, direct: true })
+  await save({ makeDefault: true })
+  const other = await rpc.state({ sessionID: "ses_other" })
+  assert.equal(other.models.edit, changes.edit)
+  assert.equal(other.direct, true)
+  assert.match(await read("edit"), /org\/test#low/)
 })
 
 test("Desktop stages model, effort, reset and direct mode until Save; Abort discards them", async t => {
@@ -137,6 +166,13 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   await press("direct")
   await press("save")
   assert.equal((await rpc.state({ sessionID: "ses_gui" })).direct, true)
+  assert.doesNotMatch(await read("general"), /^model:/m)
+  await press("sync")
+  assert.equal((await rpc.state({ sessionID: "ses_gui" })).direct, true)
+  await press("abort")
+  await press("default")
+  assert.doesNotMatch(await read("general"), /^model:/m)
+  await press("save")
   assert.match(await read("general"), /org\/test#high/)
   await press("model-general")
   await press("demo/plain")
@@ -144,9 +180,12 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   assert.equal(find("level-high"), undefined)
   await press("demo/plain")
   await press("save")
-  assert.match(await read("general"), /"demo\/plain"/)
+  assert.match(await read("general"), /org\/test#high/)
   await press("reset-general")
-  assert.match(await read("general"), /"demo\/plain"/)
+  await press("save")
+  assert.equal((await rpc.state({ sessionID: "ses_gui" })).models.general, "demo/org/test#high")
+  await press("default")
+  await press("reset-general")
   await press("save")
   assert.doesNotMatch(await read("general"), /^model:/m)
 })

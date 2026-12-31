@@ -35,19 +35,22 @@ module.exports = plugin.defineWindow(ctx => {
     if (picker) { picker = null; popup.Close() }
     const key = tabKey(sessions.Routed())
     const draft = drafts.get(key) || { expected: state, changes: {} }
-    if (role === "direct") {
-      if (value === draft.expected.direct) delete draft.direct
+    if (role === "makeDefault") {
+      draft.makeDefault = value
+      draft.sync = false
+    } else if (role === "direct") {
+      if (value === (draft.sync ? draft.expected.defaultDirect : draft.expected.direct)) delete draft.direct
       else draft.direct = value
-    } else if (value === draft.expected.models[role] && value !== "") delete draft.changes[role]
+    } else if (value === (draft.sync ? draft.expected.defaults : draft.expected.models)[role] && value !== "") delete draft.changes[role]
     else draft.changes[role] = value
-    if (Object.keys(draft.changes).length || draft.direct !== undefined) drafts.set(key, draft)
+    if (draft.sync || draft.makeDefault || Object.keys(draft.changes).length || draft.direct !== undefined) drafts.set(key, draft)
     else drafts.delete(key)
     error = ""
     changed.Fire()
   }
   let defaults = {}, catalog = []
   const current = tab => tab && sessions.Routed()?.id === tab.id && sessions.Routed()?.serverId === tab.serverId
-  function load(update) {
+  function load(update, sync = false) {
     if (picker) { picker = null; popup.Close() }
     const tab = sessions.Routed()
     const token = ++generation
@@ -76,6 +79,7 @@ module.exports = plugin.defineWindow(ctx => {
           }
           catalog = models.json.data.filter(m => m.enabled !== false && (!m.type || m.type === "chat"))
         }
+        if (sync) drafts.set(tabKey(tab), { expected: next, changes: {}, sync: true })
         state = next
       } catch (e) {
         if (token === generation) error = String(e)
@@ -197,11 +201,11 @@ module.exports = plugin.defineWindow(ctx => {
         }, [text(label, true), spacer(), ui.icon("chevron-down", { size: 12, color: "icon-weak" })])
         const rows = []
         const draft = draftFor(tab)
-        const count = draft ? Object.keys(draft.changes).length + Number(draft.direct !== undefined) : 0
+        const count = draft ? Object.keys(draft.changes).length + Number(draft.direct !== undefined) + Number(!!(draft.sync || draft.makeDefault)) : 0
         const footer = []
         if (draft && state) {
           footer.push(row([
-            text(pending ? "Saving…" : `${count} unsaved ${count === 1 ? "change" : "changes"}`, true), spacer(),
+            text(pending ? "Saving…" : draft.makeDefault ? "Update global defaults" : draft.sync ? "Sync from defaults" : `${count} unsaved ${count === 1 ? "change" : "changes"}`, true), spacer(),
             button("abort", "Abort", () => { drafts.delete(tabKey(tab)); load() }),
             ui.button({ key: "save", text: "Save", size: "small", disabled: pending, onPress: handler(() => load(draft)) }),
           ]))
@@ -209,24 +213,29 @@ module.exports = plugin.defineWindow(ctx => {
         if (!tab) rows.push(text("Open a session to manage agents."))
         if (error) rows.push(text(error))
         if (state && tab?.id === state.sessionID) {
-          const direct = draft?.direct ?? state.direct
-          rows.push(row([ui.col({ gap: 2, grow: 1 }, [text("Orchestration", true), text(draft?.direct !== undefined ? "This session · unsaved" : "This session only")]),
+          const direct = draft?.direct ?? (draft?.sync ? draft.expected.defaultDirect : state.direct)
+          rows.push(row([text("Configuration", true), spacer(),
+            button("sync", "Sync ↓", () => load(undefined, true)),
+            button("default", draft?.makeDefault ? "✓ Make default" : "Make default", () => stage("makeDefault", !draft?.makeDefault))]))
+          rows.push(text(draft?.makeDefault ? "Save publishes these settings for all sessions." : draft?.sync ? "Save replaces session overrides with global defaults." : "Sync loads global defaults into this draft."))
+          rows.push(row([ui.col({ gap: 2, grow: 1 }, [text("Orchestration", true), text(draft?.makeDefault ? "Global default" : "This session")]),
             button("direct", direct ? "Off · Enable" : "On · Disable", () => stage("direct", !direct))]))
         }
-        rows.push(row([text("Agent models · all sessions"), spacer(), button("refresh", pending ? "Syncing…" : "Refresh", () => load())]))
+        rows.push(row([text(draft?.makeDefault ? "Agent models · global" : "Agent models · this session"), spacer(), button("refresh", pending ? "Loading…" : "Refresh", () => load())]))
         if (state && tab?.id === state.sessionID) {
           for (const [group, roles] of groups) {
             rows.push(row([text(group, true), ui.frame({ grow: 1, h: 1, fill: "border-weak" })]))
             for (const [role, depth, description] of roles) {
-                const proposed = draft?.changes[role]
-                const saved = proposed === "" ? draft.expected.originals[role] : proposed ?? state.models[role]
+              const proposed = draft?.changes[role]
+              const reset = draft?.makeDefault && !state.local[role] ? state.originals[role] : state.defaults[role]
+              const saved = proposed === "" ? reset : proposed ?? (draft?.sync ? draft.expected.defaults[role] : state.models[role])
               const [base, effort] = (saved ?? defaults[role] ?? "").split("#")
               const model = catalog.find(m => ref(m) === base)
               const name = model?.name || base.slice(base.indexOf("/") + 1) || "Inherit parent model"
               const key = `model-${role}`
               const title = role === "research-worker" ? "Research worker" : role[0].toUpperCase() + role.slice(1)
-                const header = [text((proposed !== undefined ? "• " : "") + title, true), text("· " + description), spacer()]
-                if (typeof state.originals?.[role] === "string" && proposed !== "") header.push(button(`reset-${role}`, "Reset", () => stage(role, "")))
+              const header = [text((saved !== state.models[role] ? "• " : "") + title, true), text("· " + description), spacer()]
+              if (!draft?.sync && typeof reset === "string" && reset !== saved && proposed !== "") header.push(button(`reset-${role}`, "Reset", () => stage(role, "")))
               const display = base ? `${base.split("/")[0]} / ${name.replace(/Abliterated Value/i, "AV")}  ${label(effort)}` : name
               const card = [row(header), row([select(key, display, () => open(role, base, effort), base || "Choose model")])]
               rows.push(ui.col({ key: role, w: "full", shrink: false, pl: depth * 14 }, [
