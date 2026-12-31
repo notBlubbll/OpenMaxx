@@ -10,6 +10,16 @@ const tags = {
   "research-worker": "🔎 Research Worker", edit: "✏️ Edit", explore: "🔎 Explore",
 }
 const rolePrefix = /^\s*\[\s*(?:\p{Extended_Pictographic}\uFE0F?\s*)?(?:process|detective|coordinator|execution|general|research(?:[ -]?worker)?|edit|explore)\s*\]\s*/iu
+const roleIcon = /^(?:[⚡🤖🔎🔍✏]|🕵\uFE0F?(?:\u200D[♀♂])?)\uFE0F?\s*/u
+function taskLabel(description) {
+  let label = description.trim()
+  while (label) {
+    const next = label.replace(rolePrefix, "").replace(roleIcon, "")
+    if (next === label) break
+    label = next
+  }
+  return label
+}
 const obj = { type: "object", additionalProperties: true }
 const method = { input: obj, output: obj }
 const rpc = { id: "openmaxx.panel", events: {}, methods: { state: method, save: method, sessionModels: method } }
@@ -252,7 +262,7 @@ export default {
       if (!roles.has(role)) return
       const tag = tags[input.agent]
       if (tag && typeof input.description === "string" && input.description.trim()) {
-        const label = input.description.replace(rolePrefix, "").trim()
+        const label = taskLabel(input.description)
         event.input = { ...input, description: `[${tag}] ${label}`.trim() }
       }
       if (input.model) return
