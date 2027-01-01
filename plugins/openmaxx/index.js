@@ -217,17 +217,37 @@ export default {
       if (root.id !== sessionID || root.time?.archived) throw Error("Select an active session")
       // Desktop can route directly to a running worker. Only the actual
       // main session is exempt from model changes.
-      const path = new Set([sessionID])
+      const path = new Map([[sessionID, root]])
       while (root.parentID) {
         const id = root.parentID
         if (path.has(id)) throw Error("Invalid session ancestry")
-        path.add(id)
         const parent = await ctx.session.get({ sessionID: id })
         root = parent.data ?? parent
         if (root.id !== id || root.time?.archived) throw Error("Cannot resolve main session")
+        path.set(id, root)
       }
       if (active.size === 1 && active.has(root.id)) return { sessionID, count: 0 }
-      const seen = new Set([root.id])
+      // Follow running sessions up to their parents. Long-lived sessions may
+      // have thousands of idle descendants; never scan those on a timer.
+      const children = new Map()
+      const linked = new Set()
+      for (const id of active) {
+        let current = id
+        while (current && current !== root.id && !linked.has(current)) {
+          linked.add(current)
+          let info = path.get(current)
+          if (!info) {
+            try {
+              const result = await ctx.session.get({ sessionID: current })
+              info = result.data ?? result
+            } catch { break } // A session may disappear between list and get.
+          }
+          if (info.id !== current || !info.parentID || info.time?.archived) break
+          if (!children.has(info.parentID)) children.set(info.parentID, [])
+          children.get(info.parentID).push(info)
+          current = info.parentID
+        }
+      }
       const config = root.id === sessionID ? models : { ...defaults, ...await overrides(root.id) }
       const queue = [{ id: root.id, model: root.model, config }]
       const changes = []
@@ -235,12 +255,7 @@ export default {
       let registry
       const getModels = () => registry ??= catalog()
       for (const parent of queue) {
-        let cursor
-        do {
-          const page = await ctx.session.list(cursor ? { cursor } : { parentID: parent.id, archived: false, limit: 100 })
-          for (const child of page.data) {
-            if (child.parentID !== parent.id || child.time?.archived || seen.has(child.id)) continue
-            seen.add(child.id)
+          for (const child of children.get(parent.id) || []) {
             const role = child.agent === "Execution" ? "coordinator" : child.agent
             const setting = child.id === sessionID ? models[role] : parent.config[role]
             let target = child.model
@@ -259,8 +274,6 @@ export default {
             }
             queue.push({ id: child.id, model: target, config })
           }
-          cursor = page.cursor?.next
-        } while (cursor)
       }
       const issues = blocked.length ? { blocked } : {}
       if (!apply) return { sessionID, count: changes.length + blocked.length, ...issues }

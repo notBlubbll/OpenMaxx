@@ -99,20 +99,23 @@ module.exports = plugin.defineWindow(ctx => {
   let defaults = {}, catalog = []
   const current = tab => tab && sessions.Routed()?.id === tab.id && sessions.Routed()?.serverId === tab.serverId
   let mismatches = 0, checking = false, queued = false, syncing = false, syncError = ""
+  let checkID = 0
   let blockedModels = []
   const rpcOptions = tab => ({ server: tab.serverId, directory: tab.directory })
   async function checkModels(tab, apply = false) {
     if (!current(tab) || !state || state.sessionID !== tab.id || pending) return
-    if (checking) { queued = true; return }
+    if (checking && !apply) { queued = true; return }
     if (apply && (draftFor(tab) || mismatches <= blockedModels.length)) return
     const token = generation
+    const request = ++checkID
+    const valid = () => token === generation && request === checkID && current(tab)
     checking = true
     syncing = apply
     syncError = ""
     if (apply) { pending = true; changed.Fire() }
     try {
       const active = await server.RequestAsync("GET", "/api/session/active", undefined, rpcOptions(tab))
-      if (token !== generation || !current(tab)) return
+      if (!valid()) return
       if (!active.ok || !active.json?.data) throw Error("Cannot check running sessions")
       const running = Object.keys(active.json.data).filter(id => active.json.data[id]?.type === "running")
       if (!running.length) { mismatches = 0; blockedModels = []; return }
@@ -123,7 +126,7 @@ module.exports = plugin.defineWindow(ctx => {
       }
       const result = await server.RpcAsync("openmaxx.panel", "sessionModels",
         { sessionID: tab.id, running, apply, ...(apply ? { expected: state.models } : { preview }) }, rpcOptions(tab))
-      if (token !== generation || !current(tab)) return
+      if (!valid()) return
       const next = result.json?.output ?? result.json
       if (next?.error) throw Error(next.error)
       if (!result.ok || next?.sessionID !== tab.id) throw Error("Cannot check subagent models")
@@ -133,9 +136,9 @@ module.exports = plugin.defineWindow(ctx => {
       if (apply && failed) syncError = `${failed} model changes failed. Retry or refresh.`
       if (apply && !mismatches) queued = true
     } catch (e) {
-      if (token === generation) syncError = String(e)
+      if (valid()) syncError = String(e)
     } finally {
-      if (token === generation) {
+      if (token === generation && request === checkID) {
         checking = syncing = false
         if (apply) pending = false
         changed.Fire()
@@ -144,6 +147,20 @@ module.exports = plugin.defineWindow(ctx => {
     }
   }
   let scheduled = false
+  // Execution events can be missed across retries and server reconnects.
+  // Re-arm from panel renders so a hidden panel doesn't keep polling.
+  let refreshScheduled = false
+  function watchRunning(tab) {
+    if (!tab || refreshScheduled) return
+    refreshScheduled = true
+    task.delay(5, async () => {
+      refreshScheduled = false
+      const selected = sessions.Routed()
+      if (!selected || pending || checking || scheduled) return
+      if (state?.sessionID === selected.id) await checkModels(selected)
+      else if (!state && !error) load()
+    })
+  }
   function scheduleCheck() {
     if (scheduled || !state || pending) return
     if (checking) { queued = true; return }
@@ -323,8 +340,7 @@ module.exports = plugin.defineWindow(ctx => {
   for (const name of ["session.created", "session.updated", "session.deleted", "session.status", "session.idle", "session.execution.", "session.model.selected", "session.agent.selected"]) {
     server.OnEvent(name, { allServers: true }).Connect(event => {
       const tab = sessions.Routed()
-      if (tab && (!tab.serverId || event.serverId === tab.serverId) &&
-          (!event.directory || !tab.directory || tab.directory === event.directory)) scheduleCheck()
+      if (tab && (!tab.serverId || event.serverId === tab.serverId)) scheduleCheck()
     })
   }
   ctx.AddCommand({ id: "open", title: "OpenMaxx: Agent models", run: () => layout.OpenPanel("main") })
@@ -335,6 +351,7 @@ module.exports = plugin.defineWindow(ctx => {
     id: "main", title: "OpenMaxx", icon: "models",
     render(view) {
       const tab = sessions.Routed()
+      watchRunning(tab)
       return view.Memo("controls", `${tab?.id}:${changed.Version()}:${search.Version()}:${quickbtn.Version()}`, () => {
         const text = (s, strong = false) => ui.text(s, { size: strong ? 12 : 11, weight: strong ? "medium" : "regular",
           color: strong ? "text-strong" : "text-weak", truncate: true, minW: 0, shrink: true })
@@ -373,10 +390,10 @@ module.exports = plugin.defineWindow(ctx => {
             button("sync", "Sync ↓", () => load(undefined, true)),
             button("default", draft?.makeDefault ? "✓ Make default" : "Make default", () => stage("makeDefault", !draft?.makeDefault), !differsFromDefaults(draft))]))
           rows.push(text(draft?.makeDefault ? "Save publishes these settings for all sessions." : draft?.sync ? "Save replaces session overrides with global defaults." : "Sync loads global defaults into this draft."))
-          if (mismatches) status.push(row([
+          if (mismatches) status.push(ui.row({ key: "sync-status", w: "full", shrink: false, gap: 6, align: "center" }, [
             text(`${mismatches} out of sync${draft ? " · Save or abort first" : ""}`, true), spacer(),
             ui.button({ key: "sync-session", text: syncing ? "Syncing…" : "Sync session", size: "small",
-              disabled: pending || checking || !!draft || mismatches <= blockedModels.length,
+              disabled: pending || !!draft || mismatches <= blockedModels.length,
               onPress: handler(() => task.spawn(() => checkModels(tab, true))) }),
           ]))
           if (blockedModels.length) {

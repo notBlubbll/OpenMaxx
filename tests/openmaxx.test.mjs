@@ -147,7 +147,7 @@ test("viewing a nested Coordinator syncs that worker and running siblings but ne
   ])
 })
 
-test("Sync session follows nested role overrides, pagination and inherited models, scoped to the parent", async t => {
+test("Sync session follows active ancestry, nested overrides and inherited models without scanning idle history", async t => {
   const { rpc, session, store } = await setup(t)
   const sessionID = "ses_root"
   const old = { providerID: "demo", id: "org/test", variant: "low" }
@@ -165,16 +165,13 @@ test("Sync session follows nested role overrides, pagination and inherited model
     child("ses_nested", "edit", "ses_idle"), child("ses_finishing", "process"),
   ]
   const running = children.map(c => c.id).filter(id => id !== "ses_stale")
+  let finishingReads = 0
   session.get = ({ sessionID: id }) => {
     const data = children.find(c => c.id === id) || { id: sessionID, model: plain }
-    if (id === "ses_finishing") data.time.idle = 12
+    if (id === "ses_finishing" && ++finishingReads === 3) data.time.idle = 12
     return { data }
   }
-  session.list = ({ parentID, cursor }) => {
-    if (cursor === "page2") return { data: children.slice(2) }
-    if (parentID === sessionID) return { data: children.slice(0, 2), cursor: { next: "page2" } }
-    return { data: children.filter(c => c.parentID === parentID) }
-  }
+  session.list = () => assert.fail("must not scan idle history")
   const calls = []
   session.switchModel = ({ sessionID, model }) => {
     calls.push(sessionID)
@@ -380,6 +377,7 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   session.list = ({ parentID }) => ({ data: parentID === root.id ? [child] : [] })
   session.switchModel = ({ model }) => { child.model = model }
   const jobs = []
+  const timers = []
   let panel, popup, shortcut, query = "", visible = false
   const editor = { SetText: s => { query = s }, Version: () => query, Text: () => query }
   const ui = new Proxy({}, { get: (_, kind) => (props, children) => {
@@ -402,7 +400,7 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   }
   vm.runInNewContext(await readFile(new URL("../plugins/openmaxx/gui/init.js", import.meta.url), "utf8"), {
     module: {}, require: id => id === "@opencode/ui" ? ui : { defineWindow: fn => fn(ctx) },
-    task: { spawn: fn => jobs.push(fn()), delay: (_, fn) => jobs.push(fn()) },
+    task: { spawn: fn => jobs.push(fn()), delay: (seconds, fn) => seconds === 5 ? timers.push(fn) : jobs.push(fn()) },
   })
   function find(key) {
     const stack = [(visible ? popup : panel).render({ Memo: (_, __, fn) => fn(), Handler: fn => fn })]
@@ -451,10 +449,21 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   assert.equal(child.model.variant, "high")
   // Open the running child directly, with no other active sessions.
   services.Sessions.Routed = () => ({ id: child.id })
-  active[child.id] = { type: "running" }
   events.route()
   await Promise.all(jobs)
+  assert.equal(find("sync-session"), undefined)
+  // Resume without a status event, as happens after reconnecting.
+  active[child.id] = { type: "running" }
+  assert.equal(timers.length, 1)
+  await timers.shift()()
   assert.equal(find("sync-session").text, "Sync session")
+  assert.equal(find("sync-session").disabled, false)
+  assert.equal(timers.length, 1)
+  delete active[child.id]
+  await timers.shift()()
+  assert.equal(find("sync-session"), undefined)
+  active[child.id] = { type: "running" }
+  await timers.shift()()
   await press("sync-session")
   assert.equal(find("sync-session"), undefined)
   assert.deepEqual(child.model, root.model)
