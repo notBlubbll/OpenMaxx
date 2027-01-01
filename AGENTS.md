@@ -3,10 +3,10 @@
 For research, implementation and multi-step tasks, the primary agent delegates to `process`. If OpenMaxx is switched off for this session or the subagent tool is unavailable, work directly. Answer simple questions directly.
 
 - `process` sends investigations to `detective` and passes the findings to `coordinator` for implementation.
-- `detective` divides independent lookups among `research-worker` agents and reconciles their evidence.
+- `detective` delegates only to `research-worker`, `research` or `explore`. It returns consolidated evidence to its caller, including the main session when called directly. Process passes implementation tasks to Coordinator.
 - `coordinator` assigns disjoint changes to `edit` and calls `research` for missing details. `Execution` is a compatibility alias for `coordinator`.
 - `research` handles focused questions and can share `research-worker` with `detective`. Research workers do not delegate further.
-- `general` handles independent tasks using the parent model by default. Workers follow their assigned role and never route back to `process`.
+- Outside the research branch, `general` handles independent tasks using the parent model by default. Workers follow their assigned role and never route back to `process`.
 
 Use the native `subagent` tool with `agent`, a descriptive `description` and a self-contained `prompt`. Match the tag to the agent, regardless of task. For example, use `[⚡ Process] Verify SQL test availability` for Process and `[🔎 Research] Trace config loading` for Research. Omit `model` to use the configured role. Only use `sessionID` to resume a real child session. Respect disabled tools and avoid recursive delegation.
 

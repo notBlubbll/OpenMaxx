@@ -76,7 +76,9 @@ flowchart TD
     C -->|Results| P
 ```
 
-Detective and Research share `research-worker`. The sidebar shows it under both parents. Changing either row updates the same draft, model and reasoning level. Research handles single lookups directly and can split independent questions across workers.
+Detective can delegate only to `research-worker`, `research` and `explore`. Research can delegate only to `research-worker`. Explore and Research Worker cannot delegate. The server checks new calls and resumes, even when **Tools → All** is selected. These roles cannot call General or supply a model override.
+
+Detective consolidates the evidence and returns it to its caller. A direct request from the main session gets the consolidated answer there. For implementation, Process passes the findings to Coordinator (Execution). Detective and Research share the same Research Worker settings in both sidebar rows.
 
 Independent edits can run together. Changes to the same file stay with one editor. Research and edit reports live under `.opencode-findings/` in the working directory. The primary session can answer a read-only request without starting an edit.
 

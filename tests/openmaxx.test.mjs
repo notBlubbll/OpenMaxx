@@ -238,6 +238,35 @@ test("validate the entire draft before writing and reject stale edits", async t 
   assert.match(await read("edit"), /demo\/plain/)
 })
 
+test("Detective can only start and resume its own research roles; no General fallback", async t => {
+  const { hooks, session, store } = await setup(t)
+  const sessionID = "ses_detective"
+  session.get = ({ sessionID: id }) => ({ data: {
+    id, agent: id === sessionID ? "detective" : id === "ses_general" ? "general" : "research",
+    parentID: id === sessionID ? null : id === "ses_other" ? "ses_elsewhere" : sessionID,
+  } })
+  const call = (input, agent = "detective", tool = "subagent") =>
+    hooks["execute.before"]({ sessionID, agent, tool, input })
+  for (const agent of ["general", "process", "edit", "Execution", "coordinator", "detective", "unknown"])
+    await assert.rejects(call({ agent }), /Delegate only/)
+  for (const agent of ["research", "explore", "research-worker"]) await call({ agent })
+  await assert.rejects(call({ agent: "general" }, null), /Delegate only/)
+  await assert.rejects(call({ subagent_type: "general" }, "detective", "task"), /Delegate only/)
+  await call({ subagent_type: "research" }, "detective", "task")
+  await assert.rejects(call({ agent: "research", model: "demo/plain" }), /Omit model/)
+  await assert.rejects(call({ agent: "research", sessionID: "ses_general" }), /Resume only/)
+  await assert.rejects(call({ agent: "research", sessionID: "ses_other" }), /Resume only/)
+  await call({ agent: "research", sessionID: "ses_own" })
+  await call({ agent: "research-worker" }, "research")
+  store.set("tools:ses_detective", { detective: [], research: [], explore: [], "research-worker": [] })
+  for (const agent of ["detective", "research", "explore", "research-worker"])
+    await assert.rejects(call({ agent: "general" }, agent), /Never call general/)
+  await call({ agent: "general" }, "build")
+  const event = { sessionID, agent: "detective", system: [], tools: { subagent: {} } }
+  await hooks.context(event)
+  assert.match(event.system.at(-1).text, /research-worker, research, explore/)
+})
+
 test("spawn labels follow the agent even for research tasks", async t => {
   const { hooks } = await setup(t)
   const spawn = async (agent, description, extra = {}) => {

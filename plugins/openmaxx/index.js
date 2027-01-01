@@ -36,6 +36,20 @@ const variants = m => m.variants?.length
   ? m.variants.filter(v => !v.disabled && v.enabled !== false).map(v => v.id)
   : m.capabilities?.reasoning?.effort || []
 const inheritKey = role => `inherit:${role}`
+const researchChildren = new Map([
+  ["detective", ["research-worker", "research", "explore"]],
+  ["research", ["research-worker"]],
+  ["research-worker", []],
+  ["explore", []],
+])
+function delegationRule(caller) {
+  const children = researchChildren.get(caller)
+  if (!children) return ""
+  const rule = children.length
+    ? `Delegate only to ${children.join(", ")}. Omit model overrides.`
+    : "Do not delegate further."
+  return `${caller}: ${rule} Never call general. Consolidate findings and return them to your caller for any implementation.`
+}
 const directKey = id => `direct:${id}`
 const overridesKey = id => `roles:${id}`
 const globalDirect = "default:direct"
@@ -270,28 +284,44 @@ export default {
         if (blocked.includes(toolGroup.get(name))) delete event.tools[name]
       }
       if (blocked.length) event.system.push({ type: "text", text: `OpenMaxx disabled these tool groups for this role: ${blocked.join(", ")}. Respect these restrictions. If a required tool is unavailable, report the limitation.` })
-      if (!await isDirect(event.sessionID)) return
+      const rule = delegationRule(event.agent)
+      if (rule) event.system.push({ type: "text", text: rule })
+      if (!await isDirect(event.sessionID) && researchChildren.get(event.agent)?.length !== 0) return
       delete event.tools.subagent
       delete event.tools.task
+      if (researchChildren.get(event.agent)?.length === 0) return
       event.system.push({ type: "text", text: "OpenMaxx is OFF for this session. Perform work directly. Skip all delegation instructions and do not create child sessions." })
     })
     await ctx.tool.hook("execute.before", async event => {
       const group = toolGroup.get(event.tool)
+      let caller = event.agent
       if (group) {
-        let role = event.agent
-        if (!role && event.sessionID && ctx.session.get) {
+        if (!caller && event.sessionID && ctx.session.get) {
           const result = await ctx.session.get({ sessionID: event.sessionID })
-          role = (result.data ?? result).agent
+          caller = (result.data ?? result).agent
         }
-        if ((await disabled(event.sessionID, role)).includes(group)) throw Error(`${group} disabled for ${role} by OpenMaxx`)
+        if ((await disabled(event.sessionID, caller)).includes(group)) throw Error(`${group} disabled for ${caller} by OpenMaxx`)
       }
       if (!["subagent", "task"].includes(event.tool)) return
       if (await isDirect(event.sessionID)) throw Error("OpenMaxx is off for this session. Work directly.")
       const input = event.input || {}
+      const children = researchChildren.get(caller)
+      if (children) {
+        const target = input.agent ?? input.subagent_type
+        if (!children.includes(target) || (input.subagent_type && input.subagent_type !== target) || input.model)
+          throw Error(delegationRule(caller))
+        if (input.sessionID) {
+          const result = await ctx.session.get({ sessionID: input.sessionID })
+          const child = result.data ?? result
+          if (child.parentID !== event.sessionID || child.agent !== target)
+            throw Error(`Resume only your own matching child. ${delegationRule(caller)}`)
+        }
+      }
       if (input.sessionID) return
-      const role = input.agent === "Execution" ? "coordinator" : input.agent
+      const agentID = input.agent ?? input.subagent_type
+      const role = agentID === "Execution" ? "coordinator" : agentID
       if (!roles.has(role)) return
-      const tag = tags[input.agent]
+      const tag = tags[agentID]
       if (tag && typeof input.description === "string" && input.description.trim()) {
         const label = taskLabel(input.description)
         event.input = { ...input, description: `[${tag}] ${label}`.trim() }
