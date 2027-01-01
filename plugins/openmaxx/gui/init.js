@@ -1,6 +1,11 @@
 const plugin = require("@opencode/plugin")
 const ui = require("@opencode/ui")
 
+const toolLabels = {
+  Delegate: "Delegate (spawn subagents)",
+  Shell: "Shell (execute commands etc)",
+  Findings: "Findings (write_findings)",
+}
 const groups = [
   ["Workflow", [
     ["process", 0, "Plans and reviews the task"],
@@ -391,12 +396,13 @@ module.exports = plugin.defineWindow(ctx => {
                 card.push(text("Checked tools follow OpenCode permissions."))
                 const checkbox = group => {
                   const checked = !blocked.includes(group)
+                  const caption = toolLabels[group] || group
                   return ui.frame({
                     key: `tool-${rowID}-${group}`, direction: "row", align: "center", gap: 5,
                     grow: 1, w: 0, minW: 0, h: 26, px: 5, radius: 5, hover: "surface-hover",
-                    focusable: true, label: `${group}: ${checked ? "enabled" : "disabled"}`,
+                    focusable: true, label: `${caption}: ${checked ? "enabled" : "disabled"}`, help: caption,
                     onPress: handler(() => set(names.filter(g => g === group ? checked : blocked.includes(g)))),
-                  }, [ui.text(checked ? "☑" : "☐", { size: 15, color: checked ? "text-strong" : "text-weak" }), text(group, checked)])
+                  }, [ui.text(checked ? "☑" : "☐", { size: 15, color: checked ? "text-strong" : "text-weak" }), text(caption, checked)])
                 }
                 for (let i = 0; i < names.length; i += 2) {
                   card.push(row([checkbox(names[i]), names[i + 1] ? checkbox(names[i + 1]) : ui.frame({ grow: 1, w: 0 })]))
