@@ -321,7 +321,7 @@ test("fresh installs display and enforce the same role-specific defaults", async
   const initial = await rpc.state({ sessionID })
   const tools = ["read", "grep", "patch", "shell", "websearch", "subagent", "execute", "skill", "question", "write_findings", "prism_generate_image"]
   const expected = {
-    process: ["read", "subagent", "question"],
+    process: ["read", "subagent", "question", "write_findings"],
     detective: ["read", "grep", "subagent", "write_findings"],
     coordinator: ["read", "grep", "subagent"],
     research: ["read", "grep", "websearch", "subagent", "skill", "write_findings"],

@@ -70,7 +70,7 @@ const toolGroups = {
 const groups = Object.keys(toolGroups)
 // Stored settings are lists of disabled groups. An explicit [] means All.
 const allowed = {
-  process: ["Read files", "Delegate", "Ask user"],
+  process: ["Read files", "Delegate", "Ask user", "Findings"],
   detective: ["Read files", "Search files", "Delegate", "Findings"],
   coordinator: ["Read files", "Search files", "Delegate"],
   research: ["Read files", "Search files", "Web", "Delegate", "Skills", "Findings"],

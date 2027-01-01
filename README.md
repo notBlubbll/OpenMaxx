@@ -45,7 +45,7 @@ Tool choices also use plugin storage. Unchecking a group hides the corresponding
 
 | Role | Enabled groups |
 |---|---|
-| Process | Read files, delegate, ask user |
+| Process | Read files, delegate, ask user, findings |
 | Detective | Read and search files, delegate, findings |
 | Coordinator / Execution | Read and search files, delegate |
 | Research | Read and search files, web, delegate, skills, findings |
