@@ -49,14 +49,30 @@ module.exports = plugin.defineWindow(ctx => {
       draft.toolChanges ??= {}
       if (JSON.stringify(initial) === JSON.stringify(blocked)) delete draft.toolChanges[agent]
       else draft.toolChanges[agent] = blocked
+    } else if (role === "restoreOriginal") {
+      draft.makeDefault = true
+      draft.changes[value] = ""
     } else if (role === "makeDefault") {
       draft.makeDefault = value
+      if (draft.sync && value) {
+        for (const id of Object.keys(state.models)) {
+          if (state.local[id] && !(id in draft.changes)) draft.changes[id] = ""
+        }
+        draft.toolChanges = { ...state.defaultTools, ...draft.toolChanges }
+        draft.direct ??= state.defaultDirect
+      }
       draft.sync = false
     } else if (role === "direct") {
       if (value === (draft.sync ? draft.expected.defaultDirect : draft.expected.direct)) delete draft.direct
       else draft.direct = value
     } else if (value === (draft.sync ? draft.expected.defaults : draft.expected.models)[role] && value !== "") delete draft.changes[role]
     else draft.changes[role] = value
+    if (draft.makeDefault && !differsFromDefaults(draft)) draft.makeDefault = false
+    if (!draft.makeDefault && !draft.sync) {
+      for (const id of Object.keys(draft.changes)) {
+        if (draft.changes[id] === "" && !state.local[id]) delete draft.changes[id]
+      }
+    }
     if (draft.sync || draft.makeDefault || Object.keys(draft.changes).length || Object.keys(draft.toolChanges || {}).length || draft.direct !== undefined) drafts.set(key, draft)
     else drafts.delete(key)
     error = ""
@@ -67,6 +83,18 @@ module.exports = plugin.defineWindow(ctx => {
     const proposed = draft?.changes[role]
     if (proposed === "") return draft.makeDefault && !state.local[role] ? state.originals[role] : state.defaults[role]
     return proposed ?? (draft?.sync ? draft.expected.defaults[role] : state.models[role])
+  }
+  function differsFromDefaults(draft) {
+    const direct = draft?.direct ?? (draft?.sync ? draft.expected.defaultDirect : state.direct)
+    if (direct !== state.defaultDirect) return true
+    const tools = draft?.sync ? draft.expected.defaultTools : state.tools
+    const normalize = value => value || "inherit"
+    return Object.keys(state.models).some(role => {
+      if (normalize(displayedModel(role, draft)) !== normalize(state.defaults[role])) return true
+      const blocked = draft?.toolChanges?.[role] ?? tools[role] ?? []
+      const defaults = state.defaultTools[role] ?? []
+      return state.groups.some(group => blocked.includes(group) !== defaults.includes(group))
+    })
   }
   let defaults = {}, catalog = []
   const current = tab => tab && sessions.Routed()?.id === tab.id && sessions.Routed()?.serverId === tab.serverId
@@ -252,6 +280,12 @@ module.exports = plugin.defineWindow(ctx => {
           ]),
           query.every(q => "inherit parent model".includes(q)) && ui.button({ key: "inherit-model", text: "Inherit parent model",
             size: "small", variant: "outline", onPress: view.Handler(() => inherit(p.base ? "" : p.effort)) }),
+          !draftFor(p.tab) && !state.local[p.role] && !differsFromDefaults() &&
+            typeof state.originals[p.role] === "string" && state.originals[p.role] !== state.models[p.role] &&
+            query.every(q => "restore original default".includes(q)) && ui.button({
+              key: `restore-${p.role}`, text: "Restore original default", size: "small", variant: "outline",
+              onPress: view.Handler(() => { if (p === picker && current(p.tab)) stage("restoreOriginal", p.role) }),
+            }),
           rows.length ? ui.virtualList({ key: "results", w, h: Math.min(310, rows.length * 31),
             count: rows.length, estimatedRowHeight: 31, version, scrollToIndex: 0,
             renderRow(i) {
@@ -307,7 +341,7 @@ module.exports = plugin.defineWindow(ctx => {
         const row = children => ui.row({ w: "full", gap: 6, align: "center" }, children)
         const spacer = () => ui.frame({ grow: 1 })
         const handler = fn => view.Handler(() => { if (!pending && current(tab)) fn() })
-        const button = (key, label, action) => ui.button({ key, text: label, size: "small", variant: "outline", disabled: pending, onPress: handler(action) })
+        const button = (key, label, action, disabled = false) => ui.button({ key, text: label, size: "small", variant: "outline", disabled: pending || disabled, onPress: handler(() => { if (!disabled) action() }) })
         const select = (key, label, action, help) => ui.frame({
           key, direction: "row", align: "center", h: 25, radius: 5, px: 6, gap: 3, minW: 0,
           grow: 1, shrink: true, fill: "surface-2",
@@ -337,7 +371,7 @@ module.exports = plugin.defineWindow(ctx => {
           const direct = draft?.direct ?? (draft?.sync ? draft.expected.defaultDirect : state.direct)
           rows.push(row([text("Configuration", true), spacer(),
             button("sync", "Sync ↓", () => load(undefined, true)),
-            button("default", draft?.makeDefault ? "✓ Make default" : "Make default", () => stage("makeDefault", !draft?.makeDefault))]))
+            button("default", draft?.makeDefault ? "✓ Make default" : "Make default", () => stage("makeDefault", !draft?.makeDefault), !differsFromDefaults(draft))]))
           rows.push(text(draft?.makeDefault ? "Save publishes these settings for all sessions." : draft?.sync ? "Save replaces session overrides with global defaults." : "Sync loads global defaults into this draft."))
           if (mismatches) status.push(row([
             text(`${mismatches} out of sync${draft ? " · Save or abort first" : ""}`, true), spacer(),

@@ -20,13 +20,13 @@ Changes stay in a draft for the selected session in this window. A dot marks eac
 |---|---|---|
 | **Sync ↓** | Replace the draft with the latest global settings. Save to clear session overrides, or Abort to keep the previously saved session settings. | Global → session |
 | **Sync session** | Appears above the scrolling list when running subagents differ from the displayed models or reasoning levels. Drafts preview mismatches. Save or abort before switching. | Running subagents in the current main session, including the one you’re viewing |
-| **Make default** | Select this before Save to publish the session's models, reasoning and orchestration setting as defaults. Other sessions keep explicit overrides. | Session → global |
+| **Make default** | Enabled only when the displayed models, reasoning, tool selections or orchestration differ from global defaults. Select it before Save to publish those changes. Other sessions keep explicit overrides. | Session → global |
 | **Orchestration** | Off removes the delegation tools from subsequent model calls. Turn it back on to restore the workflow. | Current session |
 | **Model picker** | Search by name, ID or provider. Star a model to pin it above recent choices. | Future uses of that role |
 | **Reasoning bar** | Open the same picker and choose a level along the bottom. Click the active level again for the provider default. | Future uses of that role |
 | **Inherit parent model** | Use the adjacent reasoning dropdown to inherit the parent’s level or require an exact variant ID from the enabled chat catalog. | Re-evaluated for each parent at spawn or sync |
 | **Tools** | Expand a role to check individual tool groups. Use **All**, **None** or **Defaults**, then **Save**. Both Research Worker rows share one selection. | Session, or global with Make default |
-| **Reset** | Clear a session override. In default mode, a role without a session override can revert to its original configured model. | One role |
+| **Reset** | Clear a session override. When everything matches global defaults, open a model picker and choose **Restore original default** to stage a previously saved original model. | One role |
 | **Refresh** | Read the agent files and model catalog again. | Current panel |
 
 For example, open **Research worker**, search for `savant`, choose **SubQ Savant 1.5**, select **low**, then click **Save**. New workers launched from the session or its children use the override. To reuse it globally, click **Make default → Save**. The plugin writes `model: "subq/subq-savant-1.5#low"` in `agents/research-worker.md` and reloads the agent registry. The prompt body and shared `AGENTS.md` stay intact.
