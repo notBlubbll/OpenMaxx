@@ -56,15 +56,22 @@ module.exports = plugin.defineWindow(ctx => {
     else drafts.delete(key)
     error = ""
     changed.Fire()
+    if (role !== "tools" && role !== "direct") scheduleCheck()
+  }
+  function displayedModel(role, draft) {
+    const proposed = draft?.changes[role]
+    if (proposed === "") return draft.makeDefault && !state.local[role] ? state.originals[role] : state.defaults[role]
+    return proposed ?? (draft?.sync ? draft.expected.defaults[role] : state.models[role])
   }
   let defaults = {}, catalog = []
   const current = tab => tab && sessions.Routed()?.id === tab.id && sessions.Routed()?.serverId === tab.serverId
   let mismatches = 0, checking = false, queued = false, syncing = false, syncError = ""
+  let blockedModels = []
   const rpcOptions = tab => ({ server: tab.serverId, directory: tab.directory })
   async function checkModels(tab, apply = false) {
     if (!current(tab) || !state || state.sessionID !== tab.id || pending) return
     if (checking) { queued = true; return }
-    if (apply && (draftFor(tab) || !mismatches)) return
+    if (apply && (draftFor(tab) || mismatches <= blockedModels.length)) return
     const token = generation
     checking = true
     syncing = apply
@@ -75,18 +82,25 @@ module.exports = plugin.defineWindow(ctx => {
       if (token !== generation || !current(tab)) return
       if (!active.ok || !active.json?.data) throw Error("Cannot check running sessions")
       const running = Object.keys(active.json.data).filter(id => active.json.data[id]?.type === "running")
-      if (!running.length) { mismatches = 0; return }
+      if (!running.length) { mismatches = 0; blockedModels = []; return }
+      const draft = draftFor(tab)
+      const preview = {}
+      if (!apply && draft) {
+        for (const role of Object.keys(state.models)) preview[role] = displayedModel(role, draft)
+      }
       const result = await server.RpcAsync("openmaxx.panel", "sessionModels",
-        { sessionID: tab.id, running, apply, ...(apply ? { expected: state.models } : {}) }, rpcOptions(tab))
+        { sessionID: tab.id, running, apply, ...(apply ? { expected: state.models } : { preview }) }, rpcOptions(tab))
       if (token !== generation || !current(tab)) return
       const next = result.json?.output ?? result.json
       if (next?.error) throw Error(next.error)
       if (!result.ok || next?.sessionID !== tab.id) throw Error("Cannot check subagent models")
       mismatches = next.count
-      if (apply && mismatches) syncError = `${mismatches} model changes failed. Retry or refresh.`
+      blockedModels = next.blocked || []
+      const failed = mismatches - blockedModels.length
+      if (apply && failed) syncError = `${failed} model changes failed. Retry or refresh.`
       if (apply && !mismatches) queued = true
     } catch (e) {
-      if (token === generation) { mismatches = 0; syncError = String(e) }
+      if (token === generation) syncError = String(e)
     } finally {
       if (token === generation) {
         checking = syncing = false
@@ -112,6 +126,7 @@ module.exports = plugin.defineWindow(ctx => {
     const token = ++generation
     checking = queued = syncing = false
     mismatches = 0
+    blockedModels = []
     syncError = ""
     error = ""
     if (!update) state = null
@@ -311,18 +326,26 @@ module.exports = plugin.defineWindow(ctx => {
         }
         if (!tab) rows.push(text("Open a session to manage agents."))
         if (error) rows.push(text(error))
-        if (syncError) rows.push(text(syncError))
+        const status = []
+        if (syncError) status.push(text(syncError))
         if (state && tab?.id === state.sessionID) {
           const direct = draft?.direct ?? (draft?.sync ? draft.expected.defaultDirect : state.direct)
           rows.push(row([text("Configuration", true), spacer(),
             button("sync", "Sync ↓", () => load(undefined, true)),
             button("default", draft?.makeDefault ? "✓ Make default" : "Make default", () => stage("makeDefault", !draft?.makeDefault))]))
           rows.push(text(draft?.makeDefault ? "Save publishes these settings for all sessions." : draft?.sync ? "Save replaces session overrides with global defaults." : "Sync loads global defaults into this draft."))
-          if (mismatches && !draft) rows.push(row([
-            text(`${mismatches} running subagent${mismatches === 1 ? "" : "s"} out of sync`, true), spacer(),
+          if (mismatches) status.push(row([
+            text(`${mismatches} out of sync${draft ? " · Save or abort first" : ""}`, true), spacer(),
             ui.button({ key: "sync-session", text: syncing ? "Syncing…" : "Sync session", size: "small",
-              disabled: pending || checking, onPress: handler(() => task.spawn(() => checkModels(tab, true))) }),
+              disabled: pending || checking || !!draft || mismatches <= blockedModels.length,
+              onPress: handler(() => task.spawn(() => checkModels(tab, true))) }),
           ]))
+          if (blockedModels.length) {
+            const issue = blockedModels[0]
+            const more = blockedModels.length > 1 ? ` (+${blockedModels.length - 1} more)` : ""
+            status.push(text(`${issue.role}: ${issue.model} has no '${issue.level}'${more}`, true))
+            status.push(text(`Choose ${issue.available.length ? issue.available.join(", ") + " or " : ""}Inherit reasoning.`))
+          }
           rows.push(row([ui.col({ gap: 2, grow: 1 }, [text("Orchestration", true), text(draft?.makeDefault ? "Global default" : "This session")]),
             button("direct", direct ? "Off · Enable" : "On · Disable", () => stage("direct", !direct))]))
         }
@@ -333,7 +356,7 @@ module.exports = plugin.defineWindow(ctx => {
             for (const [role, depth, description, rowID = role] of roles) {
               const proposed = draft?.changes[role]
               const reset = draft?.makeDefault && !state.local[role] ? state.originals[role] : state.defaults[role]
-              const saved = proposed === "" ? reset : proposed ?? (draft?.sync ? draft.expected.defaults[role] : state.models[role])
+              const saved = displayedModel(role, draft)
               const [id, effort] = (saved ?? defaults[role] ?? "").split("#")
               const base = id === "inherit" ? "" : id
               const model = catalog.find(m => ref(m) === base)
@@ -389,6 +412,7 @@ module.exports = plugin.defineWindow(ctx => {
           }
         }
         return ui.col({ key: "openmaxx-models", w: "full", h: "full", pad: 8, gap: 6 }, [
+          ...status,
           ui.col({ key: "roles", w: "full", grow: 1, minH: 0, gap: 4, scrollY: true }, rows),
           ...footer,
         ])

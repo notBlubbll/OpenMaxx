@@ -98,6 +98,28 @@ test("inherited reasoning follows the live parent, requires an exact variant and
   assert.equal((await rpc.state({ sessionID })).models.general, "")
 })
 
+test("unsupported inherited effort stays visible without blocking other running roles", async t => {
+  const { rpc, session, store } = await setup(t)
+  const sessionID = "ses_root"
+  const model = { providerID: "demo", id: "org/test", variant: "high" }
+  const children = ["general", "edit"].map(agent => ({ id: `ses_${agent}`, agent, parentID: sessionID, model, time: { busy: 1 } }))
+  session.get = ({ sessionID: id }) => children.find(c => c.id === id) || { id: sessionID, model }
+  session.list = ({ parentID }) => ({ data: parentID === sessionID ? children : [] })
+  const calls = []
+  session.switchModel = input => calls.push(input)
+  store.set("roles:ses_root", { general: "inherit#medium", edit: "demo/plain" })
+  const input = { sessionID, running: children.map(c => c.id) }
+  const check = await rpc.sessionModels(input)
+  assert.equal(check.count, 2)
+  assert.deepEqual(check.blocked, [{ role: "general", model: "org/test", level: "medium", available: ["high", "low"] }])
+  const preview = { general: "inherit#high", edit: "demo/org/test#high" }
+  assert.equal((await rpc.sessionModels({ ...input, preview })).count, 0)
+  const result = await rpc.sessionModels({ ...input, preview, apply: true, expected: (await rpc.state(input)).models })
+  assert.equal(result.count, 1)
+  assert.equal(result.updated, 1)
+  assert.deepEqual(calls, [{ sessionID: "ses_edit", model: { providerID: "demo", id: "plain" } }])
+})
+
 test("viewing a nested Coordinator syncs that worker and running siblings but never the main session", async t => {
   const { rpc, session, store } = await setup(t)
   const model = { providerID: "demo", id: "org/test", variant: "low" }
@@ -408,6 +430,9 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   assert.equal(find("inherit-level-max"), undefined)
   await press("inherit-level-high")
   assert.equal(find("reasoning-general").help, "Require exact variant: high")
+  assert.equal(find("sync-session").disabled, true)
+  await press("default")
+  assert.equal(find("sync-session").disabled, true)
   await press("abort")
   assert.equal(find("reasoning-general").help, "Inherit parent reasoning")
   await press("model-edit")
@@ -468,6 +493,7 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   assert.equal((await rpc.state({ sessionID: "ses_gui" })).direct, true)
   await press("abort")
   await press("default")
+  assert.equal(find("sync-session").disabled, true)
   assert.doesNotMatch(await read("general"), /^model:/m)
   await press("save")
   assert.match(await read("general"), /org\/test#high/)

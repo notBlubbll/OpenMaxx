@@ -113,8 +113,12 @@ export default {
       const effort = value.split("#")[1]
       if (!effort) return parent
       const m = (await getModels()).find(m => m.providerID === parent.providerID && m.id === parent.id)
-      if (!m || !variants(m).includes(effort))
-        throw Error(`${parent.providerID}/${parent.id} has no exact '${effort}' variant. Choose another level or inherit reasoning.`)
+      if (!m || !variants(m).includes(effort)) {
+        const error = Error(`${parent.providerID}/${parent.id} has no exact '${effort}' variant. Choose another level or inherit reasoning.`)
+        error.reason = "unsupported-variant"
+        error.available = m ? variants(m) : []
+        throw error
+      }
       return { providerID: parent.providerID, id: parent.id, variant: effort }
     }
     async function selection(sessionID, role) {
@@ -181,13 +185,17 @@ export default {
     }
     // A role is selected by its spawning parent. Inheriting grandchildren
     // follow the parent's planned model, even when both need a switch.
-    async function sessionModels({ sessionID, running, apply = false, expected }) {
+    async function sessionModels({ sessionID, running, apply = false, expected, preview }) {
       // Desktop gets the live process list from /api/session/active. Never
       // infer activity from historical timestamps alone after a restart.
       const active = new Set(Array.isArray(running) ? running : [])
       if (!active.size) return { sessionID, count: 0 }
       const busy = child => active.has(child.id) && child.time?.busy > (child.time?.idle ?? 0)
       const { models, defaults } = await state({ sessionID })
+      // Draft values are for display only. Writes always use saved settings.
+      if (!apply && preview) {
+        for (const role of roles) if (typeof preview[role] === "string") models[role] = preview[role]
+      }
       if (apply && [...roles].some(role => expected?.[role] !== models[role]))
         throw Error("Configuration changed. Refresh before syncing.")
       const result = await ctx.session.get({ sessionID })
@@ -209,6 +217,7 @@ export default {
       const config = root.id === sessionID ? models : { ...defaults, ...await overrides(root.id) }
       const queue = [{ id: root.id, model: root.model, config }]
       const changes = []
+      const blocked = []
       let registry
       const getModels = () => registry ??= catalog()
       for (const parent of queue) {
@@ -220,7 +229,14 @@ export default {
             seen.add(child.id)
             const role = child.agent === "Execution" ? "coordinator" : child.agent
             const setting = child.id === sessionID ? models[role] : parent.config[role]
-            const target = busy(child) && roles.has(role) ? await resolve(setting, parent.model, getModels) : child.model
+            let target = child.model
+            if (busy(child) && roles.has(role)) {
+              try { target = await resolve(setting, parent.model, getModels) }
+              catch (error) {
+                if (error.reason !== "unsupported-variant") throw error
+                blocked.push({ role, level: setting.split("#")[1], model: parent.model.id, available: error.available })
+              }
+            }
             if (target && !matches(child.model, target)) changes.push({ child, model: target })
             const local = await store.get(overridesKey(child.id))
             const config = { ...(local?.followGlobal ? defaults : parent.config) }
@@ -232,7 +248,8 @@ export default {
           cursor = page.cursor?.next
         } while (cursor)
       }
-      if (!apply) return { sessionID, count: changes.length }
+      const issues = blocked.length ? { blocked } : {}
+      if (!apply) return { sessionID, count: changes.length + blocked.length, ...issues }
       let failed = 0, updated = 0
       for (const { child, model } of changes) {
         try {
@@ -245,7 +262,7 @@ export default {
         }
         catch { failed++ }
       }
-      return { sessionID, count: failed, updated }
+      return { sessionID, count: failed + blocked.length, updated, ...issues }
     }
     await ctx.session.hook("context", async event => {
       const blocked = await disabled(event.sessionID, event.agent)
