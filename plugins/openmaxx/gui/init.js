@@ -102,6 +102,29 @@ module.exports = plugin.defineWindow(ctx => {
   let checkID = 0
   let blockedModels = []
   const rpcOptions = tab => ({ server: tab.serverId, directory: tab.directory })
+  const injecting = new Set()
+  let injectionNotice = ""
+  function inject(tab) {
+    const key = tabKey(tab)
+    if (!current(tab) || !state || state.direct || injecting.has(key)) return
+    injecting.add(key)
+    injectionNotice = ""
+    changed.Fire()
+    task.spawn(async () => {
+      try {
+        const result = await server.RpcAsync("openmaxx.panel", "inject", { sessionID: tab.id }, rpcOptions(tab))
+        const next = result.json?.output ?? result.json
+        if (next?.error) throw Error(next.error)
+        if (!result.ok || !next?.queued || next.sessionID !== tab.id) throw Error("Could not inject prompt")
+        if (current(tab)) injectionNotice = "Orchestration reminder queued for the next model call."
+      } catch (e) {
+        if (current(tab)) injectionNotice = String(e)
+      } finally {
+        injecting.delete(key)
+        changed.Fire()
+      }
+    })
+  }
   async function checkModels(tab, apply = false) {
     if (!current(tab) || !state || state.sessionID !== tab.id || pending) return
     if (checking && !apply) { queued = true; return }
@@ -174,6 +197,7 @@ module.exports = plugin.defineWindow(ctx => {
     if (picker) { picker = null; popup.Close() }
     const tab = sessions.Routed()
     const token = ++generation
+    injectionNotice = ""
     checking = queued = syncing = false
     mismatches = 0
     blockedModels = []
@@ -403,7 +427,9 @@ module.exports = plugin.defineWindow(ctx => {
             status.push(text(`Choose ${issue.available.length ? issue.available.join(", ") + " or " : ""}Inherit reasoning.`))
           }
           rows.push(row([ui.col({ gap: 2, grow: 1 }, [text("Orchestration", true), text(draft?.makeDefault ? "Global default" : "This session")]),
+            button("inject", injecting.has(tabKey(tab)) ? "Injecting…" : "Inject prompt", () => inject(tab), direct || state.direct || injecting.has(tabKey(tab))),
             button("direct", direct ? "Off · Enable" : "On · Disable", () => stage("direct", !direct))]))
+          if (injectionNotice) rows.push(text(injectionNotice))
         }
         rows.push(row([text(draft?.makeDefault ? "Agent models · global" : "Agent models · this session"), spacer(), button("refresh", pending ? "Loading…" : "Refresh", () => load())]))
         if (state && tab?.id === state.sessionID) {

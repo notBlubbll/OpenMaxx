@@ -373,6 +373,8 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   const root = { id: "ses_gui", model: { providerID: "demo", id: "plain" } }
   const child = { id: "ses_existing", parentID: root.id, agent: "general", model: root.model, time: { busy: 1 } }
   const active = {}
+  const prompts = []
+  session.prompt = input => prompts.push(input)
   session.get = ({ sessionID }) => sessionID === child.id ? child : root
   session.list = ({ parentID }) => ({ data: parentID === root.id ? [child] : [] })
   session.switchModel = ({ model }) => { child.model = model }
@@ -419,6 +421,13 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   }
   await Promise.all(jobs)
   const shortcutView = { Handler: fn => fn }
+  await press("inject")
+  assert.equal(prompts.length, 1)
+  assert.equal(prompts[0].sessionID, root.id)
+  assert.equal(prompts[0].delivery, "steer")
+  assert.equal(prompts[0].resume, false)
+  assert.match(prompts[0].text, /through process only/)
+  assert.equal(find("save"), undefined)
   assert.equal(find("default").disabled, true)
   await press("default")
   assert.equal(find("save"), undefined)
@@ -451,6 +460,10 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   services.Sessions.Routed = () => ({ id: child.id })
   events.route()
   await Promise.all(jobs)
+  await press("inject")
+  assert.equal(prompts[1].sessionID, child.id)
+  assert.match(prompts[1].text, /general agent/)
+  assert.match(prompts[1].text, /Do not spawn process/)
   assert.equal(find("sync-session"), undefined)
   // Resume without a status event, as happens after reconnecting.
   active[child.id] = { type: "running" }
@@ -536,6 +549,9 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   await press("direct")
   await press("save")
   assert.equal((await rpc.state({ sessionID: "ses_gui" })).direct, true)
+  assert.equal(find("inject").disabled, true)
+  assert.match((await rpc.inject({ sessionID: root.id })).error, /Enable orchestration/)
+  assert.equal(prompts.length, 2)
   assert.equal(find("sync-session").text, "Sync session")
   assert.deepEqual(child.model, root.model)
   assert.doesNotMatch(await read("general"), /^model:/m)

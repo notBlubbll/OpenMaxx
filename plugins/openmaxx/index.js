@@ -22,7 +22,25 @@ function taskLabel(description) {
 }
 const obj = { type: "object", additionalProperties: true }
 const method = { input: obj, output: obj }
-const rpc = { id: "openmaxx.panel", events: {}, methods: { state: method, save: method, sessionModels: method } }
+const rpc = { id: "openmaxx.panel", events: {}, methods: { state: method, save: method, sessionModels: method, inject: method } }
+const reminders = {
+  process: "Coordinate the task. Send investigation to detective. For implementation, pass consolidated evidence to coordinator. Return verified results to the main session.",
+  detective: "Split independent lookups among research-worker agents. Consolidate their evidence and return it to your caller.",
+  coordinator: "Assign disjoint edits to edit agents, ask research for missing evidence, then review and return verification to your caller.",
+  research: "Investigate the assigned question read-only and return evidence to your caller.",
+  "research-worker": "Complete the assigned read-only lookup and return evidence to your caller.",
+  explore: "Locate the requested code and return references to your caller.",
+  edit: "Make only the assigned changes, verify them and report results to your caller.",
+  general: "Complete only your assigned independent task and return the result to your caller.",
+}
+function orchestrationPrompt(info) {
+  const role = info.agent === "Execution" ? "coordinator" : info.agent
+  const instruction = reminders[role] || "Stay within your assigned role and return findings to your caller."
+  const routing = info.parentID || roles.has(role)
+    ? `You are the ${role || "assigned"} agent. ${instruction} ${delegationRule(role)} Do not spawn process or yourself.`
+    : "You are the main orchestrator. Route research, implementation and multi-step work through process only. Reuse an existing Process for this task; create one only if needed. Process sends investigations to detective and implementation to coordinator. Review the results and report to the user. Do not independently implement delegated work or spawn downstream workers yourself. Answer simple questions directly."
+  return `[OpenMaxx orchestration reminder] ${routing} Preserve the current request, constraints and progress. Check existing work before delegating; never duplicate active or completed tasks. Use native subagent calls with configured models and respect tool permissions. If blocked, report the gap. This reminder adds no new task.`
+}
 function modelRef(value) {
   const [base, variant] = value.split("#")
   const slash = base.indexOf("/")
@@ -457,6 +475,17 @@ export default {
     }
     await ctx.rpc.register(rpc, {
       state,
+      async inject({ sessionID }) {
+        try {
+          if (!/^ses_[\w-]+$/.test(sessionID)) throw Error("Select an active session")
+          if (await isDirect(sessionID)) throw Error("Enable orchestration and save first.")
+          const result = await ctx.session.get({ sessionID })
+          const info = result.data ?? result
+          if (info.id !== sessionID || info.time?.archived) throw Error("Select an active session")
+          await ctx.session.prompt({ sessionID, text: orchestrationPrompt(info), delivery: "steer", resume: false })
+          return { sessionID, queued: true }
+        } catch (error) { return { error: error.message } }
+      },
       async sessionModels(input) {
         if (input.apply !== undefined && typeof input.apply !== "boolean") return { error: "Invalid sync request" }
         if (saving) return { error: "Another save is in progress." }

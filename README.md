@@ -22,6 +22,7 @@ Changes stay in a draft for the selected session in this window. A dot marks eac
 | **Sync session** | Appears above the scrolling list when running subagents differ from the displayed models or reasoning levels. Drafts preview mismatches. Save or abort before switching. | Running subagents in the current main session, including the one you’re viewing |
 | **Make default** | Enabled only when the displayed models, reasoning, tool selections or orchestration differ from global defaults. Select it before Save to publish those changes. Other sessions keep explicit overrides. | Session → global |
 | **Orchestration** | Off removes the delegation tools from subsequent model calls. Turn it back on to restore the workflow. | Current session |
+| **Inject prompt** | Send a one-time reminder to follow the OpenMaxx workflow. Main sessions route work through Process; subagents get their own role instructions. Delivered before the next model call without waking an idle session. Requires orchestration enabled and saved. | Selected session only |
 | **Model picker** | Search by name, ID or provider. Star a model to pin it above recent choices. | Future uses of that role |
 | **Reasoning bar** | Open the same picker and choose a level along the bottom. Click the active level again for the provider default. | Future uses of that role |
 | **Inherit parent model** | Use the adjacent reasoning dropdown to inherit the parent’s level or require an exact variant ID from the enabled chat catalog. | Re-evaluated for each parent at spawn or sync |
