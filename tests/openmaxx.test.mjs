@@ -380,13 +380,18 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   session.switchModel = ({ model }) => { child.model = model }
   const jobs = []
   const timers = []
-  let panel, popup, shortcut, query = "", visible = false
+  let panel, popup, shortcut, replyTime, query = "", visible = false
   const editor = { SetText: s => { query = s }, Version: () => query, Text: () => query }
   const ui = new Proxy({}, { get: (_, kind) => (props, children) => {
     if (kind === "text" && children.weight !== undefined) assert.ok(["medium", "regular"].includes(children.weight))
     return { props, children }
   } })
   const services = {
+    Timeline: {
+      Changed: { Connect: fn => { events.timeline = fn } },
+      Turns: () => [{ messageId: "msg_reply", timestamp: new Date(2027, 0, 2, 23, 12, 32).getTime() }],
+    },
+    I18n: { Date: () => "11:12 PM" },
     Popover: { Open() { visible = true }, Close() { visible = false } },
     Store: { Value: (_, value) => ({ Get: () => value, Set: v => { value = v }, Version: () => JSON.stringify(value) }) },
     Sessions: { Routed: () => ({ id: "ses_gui" }), RoutedChanged: { Connect(fn) { events.route = fn } } },
@@ -398,7 +403,8 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   }
   const ctx = {
     GetService: name => services[name], CreateEditor: () => editor, CreateSignal: () => ({ Fire() {}, Version: () => 1 }),
-    AddSlot: s => { shortcut = s }, AddCommand() {}, AddPanel: p => { panel = p }, AddPopover: p => { popup = p },
+    AddSlot: s => { if (s.at === "session.message.footer") replyTime = s; else shortcut = s },
+    AddCommand() {}, AddPanel: p => { panel = p }, AddPopover: p => { popup = p },
   }
   vm.runInNewContext(await readFile(new URL("../plugins/openmaxx/gui/init.js", import.meta.url), "utf8"), {
     module: {}, require: id => id === "@opencode/ui" ? ui : { defineWindow: fn => fn(ctx) },
@@ -421,6 +427,11 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   }
   await Promise.all(jobs)
   const shortcutView = { Handler: fn => fn }
+  const footer = { sessionId: root.id, messageId: "msg_reply", completed: true }
+  const expectedTime = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" })
+  assert.equal(replyTime.render({}, footer).props, `· ${expectedTime.format(services.Timeline.Turns()[0].timestamp)}`)
+  assert.equal(replyTime.render({}, { ...footer, completed: false }), null)
+  assert.equal(replyTime.render({}, { ...footer, messageId: "unknown" }), null)
   await press("inject")
   assert.equal(prompts.length, 1)
   assert.equal(prompts[0].sessionID, root.id)

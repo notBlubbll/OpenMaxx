@@ -25,6 +25,35 @@ const groups = [
 
 module.exports = plugin.defineWindow(ctx => {
   const sessions = ctx.GetService("Sessions")
+  const timeline = ctx.GetService("Timeline")
+  const i18n = ctx.GetService("I18n")
+  const clock = typeof Intl !== "undefined" && Intl.DateTimeFormat
+    ? new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" })
+    : null
+  function localTime(ms) {
+    if (clock) return clock.format(ms)
+    // Desktop runtimes without Intl supply a localized, sometimes minute-only, clock.
+    const time = i18n.Date(ms, "time")
+    const seconds = String(Math.floor(ms / 1000) % 60).padStart(2, "0")
+    return time.replace(/(\d{1,2})([:.])(\d{2})(?:\2\d{2})?/, `$1$2$3$2${seconds}`)
+  }
+  let turnIndex
+  timeline.Changed.Connect(() => { turnIndex = undefined })
+  ctx.AddSlot({
+    id: "reply-time", at: "session.message.footer",
+    render(_, { sessionId, messageId, completed }) {
+      if (!completed || !messageId || !sessionId) return null
+      if (turnIndex?.sessionId !== sessionId || !turnIndex.times.has(messageId)) {
+        const times = new Map()
+        for (const turn of timeline.Turns(sessionId)) {
+          if (turn.timestamp > 0) times.set(turn.messageId, turn.timestamp)
+        }
+        turnIndex = { sessionId, times }
+      }
+      const timestamp = turnIndex.times.get(messageId)
+      return timestamp ? ui.text(`· ${localTime(timestamp)}`, { size: 12, color: "text-weak" }) : null
+    },
+  })
   const server = ctx.GetService("Server")
   const search = ctx.CreateEditor()
   const popup = ctx.GetService("Popover")
