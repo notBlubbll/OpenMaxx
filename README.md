@@ -40,6 +40,18 @@ Turning off orchestration leaves running children alone. Session settings, inher
 
 Tool choices also use plugin storage. Unchecking a group hides the corresponding tools and blocks direct calls. Checking a group leaves OpenCode's existing permissions in force. This controls tool names, not every possible action: for example, Shell can still write files when Edit files is off. Code Mode controls `execute` and its integrations together. Title generation may have no tools available. Keep Delegate enabled for agents that need workers.
 
+### Local reply time
+
+OpenMaxx shows the reply’s local time, including seconds, at the right end of the model and token statistics row. The clock follows the system locale.
+
+**With model statistics**
+
+![Reply time of 3:57:50 PM aligned with the model, duration and token rate](reply-time-after.png)
+
+**With statistics hidden**
+
+![Reply time of 3:57:50 PM aligned with the copy button](reply-time-compact.png)
+
 ### Default tool access
 
 ![Process Tools panel with Read files, Delegate, and Ask user checked out of eleven tool groups](openmaxx-tools.png)
