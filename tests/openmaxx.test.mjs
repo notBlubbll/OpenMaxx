@@ -429,7 +429,11 @@ test("Desktop stages model, effort, reset and direct mode until Save; Abort disc
   const shortcutView = { Handler: fn => fn }
   const footer = { sessionId: root.id, messageId: "msg_reply", completed: true }
   const expectedTime = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" })
-  assert.equal(replyTime.render({}, footer).props, `· ${expectedTime.format(services.Timeline.Turns()[0].timestamp)}`)
+  const timestamp = replyTime.render({}, footer)
+  assert.equal(timestamp.props.h, 1)
+  assert.equal(timestamp.children[0].props, expectedTime.format(services.Timeline.Turns()[0].timestamp))
+  assert.equal(timestamp.children[0].children.pin.right, 0)
+  assert.ok(timestamp.children[0].children.pin.top < 0)
   assert.equal(replyTime.render({}, { ...footer, completed: false }), null)
   assert.equal(replyTime.render({}, { ...footer, messageId: "unknown" }), null)
   await press("inject")

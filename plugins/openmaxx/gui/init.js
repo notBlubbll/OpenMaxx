@@ -51,7 +51,10 @@ module.exports = plugin.defineWindow(ctx => {
         turnIndex = { sessionId, times }
       }
       const timestamp = turnIndex.times.get(messageId)
-      return timestamp ? ui.text(`· ${localTime(timestamp)}`, { size: 12, color: "text-weak" }) : null
+      if (!timestamp) return null
+      return ui.frame({ w: "full", h: 1, clip: false }, [
+        ui.text(localTime(timestamp), { pin: { right: 0, top: -36 }, size: 12, color: "text-weak" }),
+      ])
     },
   })
   const server = ctx.GetService("Server")
